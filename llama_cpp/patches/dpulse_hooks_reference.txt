@@ -1,0 +1,407 @@
+=== include/llama.h (13 DPulse lines) ===
+@@ lines 1204-1212 @@
+ 1204:     // Get the input embeddings of a specific layer, mirroring llama_get_embeddings()
+ 1205:     LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);
+ 1206: 
+ 1207:     // DPulse hierarchical speculative draft parameters (GGML backend-agnostic;
+ 1208:     // reuses target model's frozen tok_embd, MTP full-attention block, output_norm, and output weights).
+ 1209:     struct llama_dpulse_coarse_layer_weights {
+ 1210:         struct ggml_tensor * attn_norm;
+ 1211:         struct ggml_tensor * wq;
+ 1212:         struct ggml_tensor * wk;
+@@ lines 1220-1226 @@
+ 1220:         struct ggml_tensor * w_down;
+ 1221:     };
+ 1222: 
+ 1223:     struct llama_dpulse_params {
+ 1224:         int32_t d_model;
+ 1225:         int32_t n_heads;
+ 1226:         int32_t n_kv_heads;
+@@ lines 1246-1252 @@
+ 1246:         struct ggml_tensor * chunker_proj;
+ 1247:         struct ggml_tensor * chunker_norm;
+ 1248:         struct ggml_tensor * coarse_init;
+ 1249:         struct llama_dpulse_coarse_layer_weights coarse_layers[4];
+ 1250: 
+ 1251:         struct ggml_tensor * conv_in_norm;
+ 1252:         struct ggml_tensor * conv_proj;
+@@ lines 1281-1302 @@
+ 1281:         int32_t              d2t_size;
+ 1282:     };
+ 1283: 
+ 1284:     LLAMA_API bool llama_dpulse_reset(
+ 1285:             struct llama_context             * ctx_tgt,
+ 1286:             const struct llama_dpulse_params * params,
+ 1287:             llama_seq_id                       seq_id);
+ 1288: 
+ 1289:     LLAMA_API bool llama_dpulse_ingest(
+ 1290:             struct llama_context             * ctx_tgt,
+ 1291:             const struct llama_dpulse_params * params,
+ 1292:             llama_seq_id                       seq_id,
+ 1293:             int32_t                            row0,
+ 1294:             int32_t                            n_rows,
+ 1295:             const llama_token                * tokens);
+ 1296: 
+ 1297:     LLAMA_API int32_t llama_dpulse_draft(
+ 1298:             struct llama_context             * ctx_tgt,
+ 1299:             const struct llama_dpulse_params * params,
+ 1300:             llama_seq_id                       seq_id,
+ 1301:             llama_token                        anchor_tok,
+ 1302:             int32_t                            n_draft,
+@@ lines 1304-1312 @@
+ 1304:             llama_token                      * out_tokens,
+ 1305:             float                            * out_probs);
+ 1306: 
+ 1307:     LLAMA_API int32_t llama_dpulse_step(
+ 1308:             struct llama_context             * ctx_tgt,
+ 1309:             const struct llama_dpulse_params * params,
+ 1310:             llama_seq_id                       seq_id,
+ 1311:             int32_t                            ingest_row0,
+ 1312:             int32_t                            ingest_n_rows,
+@@ lines 1317-1323 @@
+ 1317:             llama_token                      * out_tokens,
+ 1318:             float                            * out_probs);
+ 1319: 
+ 1320:     LLAMA_API void llama_dpulse_free(struct llama_context * ctx_tgt);
+ 1321: 
+ 1322:     // Write the enabled layer inputs to a device buffer [n_layer_inp*n_embd, n_batch] instead of host memory.
+ 1323:     // Row r holds the token at batch index r, layers in ascending layer id order.
+=== src/CMakeLists.txt (1 DPulse lines) ===
+@@ lines 15-21 @@
+   15:     llama-batch.cpp
+   16:     llama-chat.cpp
+   17:     llama-context.cpp
+   18:     llama-dpulse.cpp
+   19:     llama-cparams.cpp
+   20:     llama-grammar.cpp
+   21:     llama-graph.cpp
+=== common/CMakeLists.txt (2 DPulse lines) ===
+@@ lines 111-118 @@
+  111:     sampling.h
+  112:     speculative.cpp
+  113:     speculative.h
+  114:     speculative-dpulse.cpp
+  115:     speculative-dpulse.h
+  116:     subproc.cpp
+  117:     subproc.h
+  118:     trie.cpp
+=== common/common.h (4 DPulse lines) ===
+@@ lines 182-188 @@
+  182:     COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,   // DSpark speculative decoding (DFlash + Markov head)
+  183:     COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2,  // DFlash2 speculative decoding (DFlash + selector)
+  184:     COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR, // LiliCorr speculative decoding (DFlash + scorer)
+  185:     COMMON_SPECULATIVE_TYPE_DRAFT_DPULSE,   // DPulse hierarchical top-down parallel speculative decoding
+  186:     COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE,   // simple self-speculative decoding based on n-grams
+  187:     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K,    // self-speculative decoding with n-gram keys only
+  188:     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,  // self-speculative decoding with n-gram keys and 4 m-gram values
+@@ lines 373-380 @@
+  373: 
+  374:     std::vector<llama_model_tensor_buft_override> tensor_buft_overrides;
+  375: 
+  376:     // DPulse sidecar GGUF adapter path (optional, for draft-dpulse)
+  377:     std::string dpulse_draft_path;
+  378: };
+  379: 
+  380: struct common_params_speculative_ngram_mod {
+@@ lines 427-433 @@
+  427:                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
+  428:                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+  429:                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR ||
+  430:                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DPULSE;
+  431:         });
+  432: 
+  433:         return needs_rs_seq ? draft.n_max : 0u;
+=== common/common.cpp (1 DPulse lines) ===
+@@ lines 1724-1730 @@
+ 1724:     mparams.progress_callback           = params.load_progress_callback;
+ 1725:     mparams.progress_callback_user_data = params.load_progress_callback_user_data;
+ 1726:     mparams.no_alloc                    = params.no_alloc;
+ 1727:     mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end() || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DPULSE) != params.speculative.types.end() || !params.speculative.draft.dpulse_draft_path.empty();
+ 1728: 
+ 1729:     return mparams;
+ 1730: }
+=== common/arg.cpp (6 DPulse lines) ===
+@@ lines 4354-4369 @@
+ 4354:         }
+ 4355:     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_IMATRIX}).set_env("LLAMA_ARG_SPEC_DRAFT_MODEL"));
+ 4356:     add_opt(common_arg(
+ 4357:         {"--dpulse-draft"}, "FNAME",
+ 4358:         "DPulse hierarchical speculative draft adapter GGUF (auto-enables --spec-type draft-dpulse)",
+ 4359:         [](common_params & params, const std::string & value) {
+ 4360:             params.speculative.draft.dpulse_draft_path = value;
+ 4361:             if (std::find(params.speculative.types.begin(), params.speculative.types.end(),
+ 4362:                           COMMON_SPECULATIVE_TYPE_DRAFT_DPULSE) == params.speculative.types.end()) {
+ 4363:                 params.speculative.types.push_back(COMMON_SPECULATIVE_TYPE_DRAFT_DPULSE);
+ 4364:             }
+ 4365:         }
+ 4366:     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_DPULSE_DRAFT"));
+ 4367:     add_opt(common_arg(
+ 4368:         {"--spec-type"}, common_speculative_all_types_str(),
+ 4369:         string_format("comma-separated list of types of speculative decoding to use (default: %s)\n",
+=== common/speculative.cpp (87 DPulse lines) ===
+@@ lines 1-5 @@
+    1: #include "speculative.h"
+    2: #include "speculative-dpulse.h"
+    3: 
+    4: #include "common.h"
+    5: #include "ggml.h"
+@@ lines 79-85 @@
+   79:     {"draft-dspark",   COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK},
+   80:     {"draft-dflash2",  COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2},
+   81:     {"draft-lilicorr", COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR},
+   82:     {"draft-dpulse",   COMMON_SPECULATIVE_TYPE_DRAFT_DPULSE},
+   83:     {"ngram-simple",   COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE},
+   84:     {"ngram-map-k",    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
+   85:     {"ngram-map-k4v",  COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
+@@ lines 2880-2894 @@
+ 2880: };
+ 2881: 
+ 2882: //
+ 2883: // DPulse hierarchical top-down parallel speculative draft implementation (GGML backend-agnostic)
+ 2884: //
+ 2885: 
+ 2886: struct common_speculative_impl_draft_dpulse : public common_speculative_impl {
+ 2887:     common_params_speculative_draft params;
+ 2888: 
+ 2889:     dpulse_gguf_model * dpulse_model  = nullptr;
+ 2890:     ggml_backend_t      owned_backend = nullptr;
+ 2891:     llama_dpulse_params dp            = {};
+ 2892: 
+ 2893:     int32_t draft_n_min = 1;
+ 2894:     float   draft_p_min = 0.0f;
+@@ lines 2905-2911 @@
+ 2905:     int64_t n_drafts       = 0;
+ 2906:     int64_t n_tok_emit     = 0;
+ 2907: 
+ 2908:     static void bind_coarse(llama_dpulse_coarse_layer_weights & dst, const dpulse_coarse_layer_tensors & src) {
+ 2909:         dst.attn_norm = src.attn_norm;
+ 2910:         dst.wq        = src.wq;
+ 2911:         dst.wk        = src.wk;
+@@ lines 2919-2926 @@
+ 2919:         dst.w_down    = src.w_down;
+ 2920:     }
+ 2921: 
+ 2922:     common_speculative_impl_draft_dpulse(const common_params_speculative & spec_params, uint32_t n_seq)
+ 2923:         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_DPULSE, n_seq, spec_params.draft.n_max)
+ 2924:         , params(spec_params.draft)
+ 2925:         , draft_n_min(spec_params.draft.n_min)
+ 2926:         , draft_p_min(spec_params.draft.p_min)
+@@ lines 2929-2941 @@
+ 2929:         , pending_row0(n_seq, 0)
+ 2930:         , pending_tokens(n_seq)
+ 2931:         , pending_commit_n(n_seq, 0) {
+ 2932:         SPC_INF("%s", "initializing speculative implementation 'draft-dpulse'\n");
+ 2933: 
+ 2934:         const std::string adapter_path = !params.dpulse_draft_path.empty()
+ 2935:             ? params.dpulse_draft_path
+ 2936:             : params.mparams.path;
+ 2937:         if (adapter_path.empty()) {
+ 2938:             throw std::runtime_error("draft-dpulse requires --dpulse-draft <adapter.gguf> (or -md <adapter.gguf>)");
+ 2939:         }
+ 2940: 
+ 2941:         ggml_backend_t backend = nullptr;
+@@ lines 2946-2963 @@
+ 2946:         }
+ 2947: 
+ 2948:         std::string err;
+ 2949:         dpulse_model = dpulse_gguf_load(adapter_path, backend, &err);
+ 2950:         if (!dpulse_model && backend != nullptr) {
+ 2951:             SPC_WRN("DPulse GPU backend load failed (%s), falling back to CPU backend\n", err.c_str());
+ 2952:             ggml_backend_free(owned_backend);
+ 2953:             owned_backend = nullptr;
+ 2954:             dpulse_model = dpulse_gguf_load(adapter_path, nullptr, &err);
+ 2955:         }
+ 2956:         if (!dpulse_model) {
+ 2957:             throw std::runtime_error("failed to load DPulse adapter '" + adapter_path + "': " + err);
+ 2958:         }
+ 2959: 
+ 2960:         const auto & hp = dpulse_model->hparams;
+ 2961:         dp = {};
+ 2962:         dp.d_model               = hp.d_model;
+ 2963:         dp.n_heads               = hp.n_heads;
+@@ lines 2977-3021 @@
+ 2977:         dp.max_draft_k           = hp.max_draft_k;
+ 2978:         dp.rms_norm_eps          = hp.rms_norm_eps;
+ 2979: 
+ 2980:         dp.eh_down_norm          = dpulse_model->eh_down_norm;
+ 2981:         dp.eh_down               = dpulse_model->eh_down;
+ 2982:         dp.chunker_proj          = dpulse_model->chunker_proj;
+ 2983:         dp.chunker_norm          = dpulse_model->chunker_norm;
+ 2984:         dp.coarse_init           = dpulse_model->coarse_init;
+ 2985:         for (int32_t l = 0; l < hp.n_coarse_layers && l < 4; ++l) {
+ 2986:             bind_coarse(dp.coarse_layers[l], dpulse_model->coarse_layers[(size_t) l]);
+ 2987:         }
+ 2988:         dp.conv_in_norm          = dpulse_model->conv_in_norm;
+ 2989:         dp.conv_proj             = dpulse_model->conv_proj;
+ 2990:         dp.conv_out_norm         = dpulse_model->conv_out_norm;
+ 2991:         dp.coarse_attn_bias_host = dpulse_model->coarse_attn_bias_host.empty() ? nullptr : dpulse_model->coarse_attn_bias_host.data();
+ 2992: 
+ 2993:         dp.lat_in_norm           = dpulse_model->lat_in_norm;
+ 2994:         dp.lat_gate              = dpulse_model->lat_gate;
+ 2995:         dp.lat_up                = dpulse_model->lat_up;
+ 2996:         dp.lat_down              = dpulse_model->lat_down;
+ 2997:         dp.lat_slot_emb          = dpulse_model->lat_slot_emb;
+ 2998:         dp.eh_slot_bias          = dpulse_model->eh_slot_bias;
+ 2999: 
+ 3000:         dp.lora_q_down           = dpulse_model->lora_q_down;
+ 3001:         dp.lora_q_up             = dpulse_model->lora_q_up;
+ 3002:         dp.lora_k_down           = dpulse_model->lora_k_down;
+ 3003:         dp.lora_k_up             = dpulse_model->lora_k_up;
+ 3004:         dp.lora_v_down           = dpulse_model->lora_v_down;
+ 3005:         dp.lora_v_up             = dpulse_model->lora_v_up;
+ 3006:         dp.lora_o_down           = dpulse_model->lora_o_down;
+ 3007:         dp.lora_o_up             = dpulse_model->lora_o_up;
+ 3008:         dp.lora_gate_down        = dpulse_model->lora_gate_down;
+ 3009:         dp.lora_gate_up          = dpulse_model->lora_gate_up;
+ 3010:         dp.lora_up_down          = dpulse_model->lora_up_down;
+ 3011:         dp.lora_up_up            = dpulse_model->lora_up_up;
+ 3012:         dp.lora_down_down        = dpulse_model->lora_down_down;
+ 3013:         dp.lora_down_up          = dpulse_model->lora_down_up;
+ 3014:         dp.lora_slot_gate_host   = dpulse_model->lora_slot_gate_host.empty() ? nullptr : dpulse_model->lora_slot_gate_host.data();
+ 3015: 
+ 3016:         dp.d2t                   = dpulse_model->d2t;
+ 3017:         dp.d2t_host              = dpulse_model->d2t_host.empty() ? nullptr : dpulse_model->d2t_host.data();
+ 3018:         dp.d2t_size              = (int32_t) dpulse_model->d2t_host.size();
+ 3019: 
+ 3020:         if (params.ctx_tgt) {
+ 3021:             llama_set_embeddings_nextn(params.ctx_tgt, true, false);
+@@ lines 3026-3040 @@
+ 3026:             this->n_max = hp.max_draft_k;
+ 3027:         }
+ 3028: 
+ 3029:         SPC_INF("loaded DPulse-v%d adapter '%s' (target=%s, d_coarse=%d, C_enc=%d, R=%d, W=%d, max_k=%d, d2t=%d, backend=%s)\n",
+ 3030:                 hp.version, adapter_path.c_str(), hp.target_model.c_str(), hp.d_coarse,
+ 3031:                 hp.chunk_size_enc, hp.prefix_len, hp.local_win, hp.max_draft_k, dp.d2t_size,
+ 3032:                 ggml_backend_name(dpulse_model->backend));
+ 3033:     }
+ 3034: 
+ 3035:     ~common_speculative_impl_draft_dpulse() override {
+ 3036:         if (n_drafts > 0) {
+ 3037:             SPC_INF("DPulse breakdown (%lld rounds): ingest=%.2f ms (%.3f ms/call, %lld calls), draft=%.2f ms (%.3f ms/round), avg_emit=%.2f tok/round\n",
+ 3038:                     (long long) n_drafts,
+ 3039:                     dp_t_ingest_us / 1000.0,
+ 3040:                     n_ingests > 0 ? (dp_t_ingest_us / 1000.0) / n_ingests : 0.0,
+@@ lines 3044-3054 @@
+ 3044:                     (double) n_tok_emit / (double) n_drafts);
+ 3045:         }
+ 3046:         if (params.ctx_tgt) {
+ 3047:             llama_dpulse_free(params.ctx_tgt);
+ 3048:         }
+ 3049:         if (dpulse_model) {
+ 3050:             dpulse_gguf_free(dpulse_model);
+ 3051:             dpulse_model = nullptr;
+ 3052:         }
+ 3053:         if (owned_backend) {
+ 3054:             ggml_backend_free(owned_backend);
+@@ lines 3064-3070 @@
+ 3064:     }
+ 3065: 
+ 3066:     bool process(const common_batch & batch_in) override {
+ 3067:         if (!dpulse_model || !params.ctx_tgt || batch_in.size() <= 0) return true;
+ 3068: 
+ 3069:         std::vector<int32_t> s_row0(n_seq, -1);
+ 3070:         std::vector<std::vector<llama_token>> s_toks(n_seq);
+@@ lines 3085-3103 @@
+ 3085:             if (s_toks[sid].empty()) continue;
+ 3086:             if (!in_decode[sid]) {
+ 3087:                 if (!seq_initialized[sid]) {
+ 3088:                     if (!llama_dpulse_reset(params.ctx_tgt, &dp, sid)) {
+ 3089:                         SPC_ERR("llama_dpulse_reset failed for seq_id=%d\n", (int) sid);
+ 3090:                         return false;
+ 3091:                     }
+ 3092:                     seq_initialized[sid] = true;
+ 3093:                 }
+ 3094:                 const int64_t t0 = ggml_time_us();
+ 3095:                 const bool ok = llama_dpulse_ingest(
+ 3096:                     params.ctx_tgt, &dp, sid, s_row0[sid], (int32_t) s_toks[sid].size(), s_toks[sid].data());
+ 3097:                 dp_t_ingest_us += ggml_time_us() - t0;
+ 3098:                 n_ingests++;
+ 3099:                 if (!ok) {
+ 3100:                     SPC_ERR("llama_dpulse_ingest(prefill) failed for seq_id=%d\n", (int) sid);
+ 3101:                     return false;
+ 3102:                 }
+ 3103:             } else {
+@@ lines 3109-3115 @@
+ 3109:     }
+ 3110: 
+ 3111:     void draft(common_speculative_draft_params_vec & dparams) override {
+ 3112:         if (!dpulse_model || !params.ctx_tgt) return;
+ 3113: 
+ 3114:         for (llama_seq_id sid = 0; sid < (llama_seq_id) n_seq; ++sid) {
+ 3115:             auto & d = dparams[sid];
+@@ lines 3126-3132 @@
+ 3126: 
+ 3127:             std::vector<llama_token> drafted((size_t) k, LLAMA_TOKEN_NULL);
+ 3128:             const int64_t t0 = ggml_time_us();
+ 3129:             const int32_t n_got = llama_dpulse_step(
+ 3130:                 params.ctx_tgt, &dp, sid, row0, n_commit, ing_toks,
+ 3131:                 d.id_last, k, this->draft_p_min, drafted.data(), nullptr);
+ 3132:             dp_t_draft_us += ggml_time_us() - t0;
+@@ lines 3145-3151 @@
+ 3145:     }
+ 3146: 
+ 3147:     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
+ 3148:         if (!dpulse_model || !params.ctx_tgt) return;
+ 3149:         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) return;
+ 3150:         const int32_t avail = (int32_t) pending_tokens[seq_id].size();
+ 3151:         if (avail <= 0) return;
+@@ lines 3220-3226 @@
+ 3220:         case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:   return "draft-dspark";
+ 3221:         case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:  return "draft-dflash2";
+ 3222:         case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR: return "draft-lilicorr";
+ 3223:         case COMMON_SPECULATIVE_TYPE_DRAFT_DPULSE:   return "draft-dpulse";
+ 3224:         case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:   return "ngram-simple";
+ 3225:         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:    return "ngram-map-k";
+ 3226:         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:  return "ngram-map-k4v";
+@@ lines 3274-3283 @@
+ 3274:     }
+ 3275: 
+ 3276:     const std::string arch = gguf_get_val_str(gguf_ctx.get(), arch_id);
+ 3277:     if (arch == "dpulse") {
+ 3278:         SPC_INF("auto-detected speculative type '%s' from the DPulse adapter metadata\n",
+ 3279:                 common_speculative_type_to_str(COMMON_SPECULATIVE_TYPE_DRAFT_DPULSE).c_str());
+ 3280:         return { COMMON_SPECULATIVE_TYPE_DRAFT_DPULSE };
+ 3281:     }
+ 3282:     if (arch != "dflash") {
+ 3283:         const uint32_t block_count = gguf_get_val_u32(gguf_ctx.get(), gguf_find_key(gguf_ctx.get(), (arch + ".block_count").c_str()));
+@@ lines 3317-3323 @@
+ 3317:             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
+ 3318:             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
+ 3319:             case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
+ 3320:             case COMMON_SPECULATIVE_TYPE_DRAFT_DPULSE:
+ 3321:                 n_max = std::max(n_max, std::max(0, spec->draft.n_max));
+ 3322:                 break;
+ 3323:             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
+@@ lines 3541-3553 @@
+ 3541:     cparams.ctx_other = ctx_tgt;
+ 3542: 
+ 3543:     std::string model_path;
+ 3544:     const bool is_dpulse_sidecar = has_draft && dpulse_is_gguf_adapter(params.speculative.draft.mparams.path);
+ 3545:     if (is_dpulse_sidecar) {
+ 3546:         if (params.speculative.draft.dpulse_draft_path.empty()) {
+ 3547:             params.speculative.draft.dpulse_draft_path = params.speculative.draft.mparams.path;
+ 3548:         }
+ 3549:         LOG_INF("%s: detected DPulse hierarchical adapter '%s' (no standalone draft model load required)\n",
+ 3550:                 __func__, params.speculative.draft.dpulse_draft_path.c_str());
+ 3551:     } else if (has_draft) {
+ 3552:         model_path = params.speculative.draft.mparams.path;
+ 3553:         LOG_INF("%s: loading draft model '%s'\n", __func__, model_path.c_str());
+@@ lines 3647-3655 @@
+ 3647:         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,   params.draft.ctx_dft != nullptr);
+ 3648:         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2,  params.draft.ctx_dft != nullptr);
+ 3649:         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR, params.draft.ctx_dft != nullptr);
+ 3650:         const bool has_dpulse_adapter = !params.draft.dpulse_draft_path.empty() ||
+ 3651:                 (!params.draft.mparams.path.empty() && dpulse_is_gguf_adapter(params.draft.mparams.path));
+ 3652:         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DPULSE,   has_dpulse_adapter);
+ 3653:     }
+ 3654: 
+ 3655:     std::vector<std::unique_ptr<common_speculative_impl>> impls = {};
+@@ lines 3709-3716 @@
+ 3709:                 }
+ 3710:                 break;
+ 3711:             }
+ 3712:             case COMMON_SPECULATIVE_TYPE_DRAFT_DPULSE: {
+ 3713:                 impls.push_back(std::make_unique<common_speculative_impl_draft_dpulse>(config.params, n_seq));
+ 3714:                 break;
+ 3715:             }
+ 3716:             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE: {

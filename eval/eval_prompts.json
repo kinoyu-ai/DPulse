@@ -1,0 +1,18 @@
+[
+  {
+    "domain": "code",
+    "prompt": "Write a complete, well-documented Python implementation of a thread-safe LRU cache with TTL expiration, including unit tests and Big-O complexity analysis."
+  },
+  {
+    "domain": "math",
+    "prompt": "Prove carefully that there are infinitely many prime numbers congruent to 3 modulo 4, and then solve the Diophantine equation x^2 + 2 = y^3 over the integers step by step."
+  },
+  {
+    "domain": "en",
+    "prompt": "Explain the architecture of modern flash memory SSDs, including NAND flash cells, wear leveling, garbage collection, FTL mapping tables, and write amplification, in clear technical prose."
+  },
+  {
+    "domain": "ja",
+    "prompt": "分散データベースにおけるRaft合意アルゴリズムの仕組みについて、リーダー選出、ログ複製、安全性保証、ネットワーク分断時の挙動を具体例を交えて詳しく日本語で解説してください。"
+  }
+]

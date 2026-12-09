@@ -1,0 +1,33 @@
+Creative Commons Attribution-NonCommercial 4.0 International (CC BY-NC 4.0)
+
+Copyright (c) 2026 DPulse Authors
+
+This work ("DPulse" source code, scripts, documentation, and trained adapter
+weights) is licensed under the Creative Commons Attribution-NonCommercial 4.0
+International License (CC BY-NC 4.0).
+
+You are free to:
+  - Share — copy and redistribute the material in any medium or format
+  - Adapt — remix, transform, and build upon the material
+
+Under the following terms:
+  - Attribution — You must give appropriate credit, provide a link to the
+    license, and indicate if changes were made.
+  - NonCommercial — You may NOT use the material for commercial purposes.
+    Commercial use of DPulse code, trained adapter weights, or derivative
+    works is strictly prohibited without prior written permission from the
+    copyright holders.
+  - No additional restrictions — You may not apply legal terms or
+    technological measures that legally restrict others from doing anything
+    the license permits.
+
+Full license text:
+https://creativecommons.org/licenses/by-nc/4.0/legalcode
+
+Third-Party Notices:
+  - DPulse is designed to operate as a lightweight speculative decoding
+    adapter alongside the Qwen3.5-9B base model. No Qwen3.5-9B base model
+    weights are included in this repository; users must obtain and comply
+    with the upstream Qwen3.5 license independently.
+  - The llama.cpp integration files are provided as patches/extensions for
+    upstream llama.cpp (MIT License).
