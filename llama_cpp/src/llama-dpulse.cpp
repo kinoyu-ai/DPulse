@@ -23,7 +23,7 @@ struct dpulse_seq_gpu {
     ggml_context         * ctx = nullptr;
     ggml_backend_buffer_t  buf = nullptr;
 
-    // Persistent GPU state:
+    // Persistent backend state:
     // - k_eh_win[2]: [hd, nkv, W] F32 (post attn_norm -> wk -> attn_k_norm, pre-RoPE)
     // - v_eh_win[2]: [hd, nkv, W] F32 (post attn_norm -> wv)
     // - k_u_prefix:  [hd, nkv, R] F32 (pre-RoPE'd at positions 0..R-1)
@@ -115,12 +115,24 @@ struct dpulse_ctx_state {
 static std::mutex g_dpulse_mtx;
 static std::unordered_map<const llama_context *, std::unique_ptr<dpulse_ctx_state>> g_dpulse_states;
 
+static ggml_tensor * get_target_lm_head(const llama_model & model) {
+    return model.output ? model.output : model.tok_embd;
+}
+
 static ggml_backend_t pick_dpulse_backend(const llama_context * ctx_tgt, const ggml_tensor * ref_tensor) {
     const auto & bks = ctx_tgt->get_backends();
     if (ref_tensor && ref_tensor->buffer) {
+        if (ggml_backend_buffer_is_host(ref_tensor->buffer)) {
+            for (const auto & b : bks) {
+                ggml_backend_dev_t d = ggml_backend_get_device(b.get());
+                if (d && ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_CPU) return b.get();
+            }
+        }
         ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(ref_tensor->buffer));
-        for (const auto & b : bks) {
-            if (ggml_backend_get_device(b.get()) == dev) return b.get();
+        if (dev != nullptr) {
+            for (const auto & b : bks) {
+                if (ggml_backend_get_device(b.get()) == dev) return b.get();
+            }
         }
     }
     return bks.empty() ? nullptr : bks[0].get();
@@ -147,13 +159,14 @@ static dpulse_ctx_state & get_or_init_state(const llama_context * ctx_tgt, const
         ptr = std::make_unique<dpulse_ctx_state>();
         const auto & model = ctx_tgt->get_model();
         const llama_layer * blk = get_target_mtp_layer(model);
-        ptr->bk = pick_dpulse_backend(ctx_tgt, model.output);
+        ggml_tensor * lm_head = get_target_lm_head(model);
+        ptr->bk = pick_dpulse_backend(ctx_tgt, lm_head);
 
         const bool all_same =
             ptr->bk != nullptr &&
             blk != nullptr &&
             tensor_on_backend(model.tok_embd, ptr->bk) &&
-            tensor_on_backend(model.output, ptr->bk) &&
+            tensor_on_backend(lm_head, ptr->bk) &&
             tensor_on_backend(blk->wq, ptr->bk) &&
             tensor_on_backend(blk->nextn.eh_proj, ptr->bk) &&
             tensor_on_backend(params->eh_down, ptr->bk) &&
@@ -181,15 +194,15 @@ static ggml_tensor * get_or_build_output_sub(
         dpulse_ctx_state & st,
         const llama_model & model,
         const llama_dpulse_params * params) {
+    ggml_tensor * full_out = get_target_lm_head(model);
     if (!params->d2t || !params->d2t_host || params->d2t_size <= 0) {
-        return model.output;
+        return full_out;
     }
-    if (st.output_sub && st.cached_d2t == params->d2t && st.cached_out == model.output) {
+    if (st.output_sub && st.cached_d2t == params->d2t && st.cached_out == full_out) {
         return st.output_sub;
     }
 
     st.free_sub();
-    const ggml_tensor * full_out = model.output;
     const int64_t ne0    = full_out->ne[0];
     const int64_t v_full = full_out->ne[1];
     const int64_t v_sub  = params->d2t_size;
@@ -398,6 +411,10 @@ static ggml_tensor * apply_lora_add(
 }
 
 struct ingest_build_result {
+    ggml_tensor * h_host_in_t   = nullptr; // populated only when h_nextn_dev == nullptr (CPU / event-less backends)
+    const float * h_host_src    = nullptr;
+    size_t        h_host_nbytes = 0;
+
     ggml_tensor * tok_ids_t     = nullptr;
     ggml_tensor * pos_coarse_t  = nullptr;
     ggml_tensor * mask_coarse_t = nullptr;
@@ -425,6 +442,7 @@ static ingest_build_result build_ingest_nodes(
         const llama_model & model,
         const llama_layer * blk,
         ggml_tensor * h_dev,
+        const float * h_host,
         const llama_dpulse_params * params,
         dpulse_seq_gpu & seq,
         int32_t row0,
@@ -440,6 +458,19 @@ static ingest_build_result build_ingest_nodes(
     const int32_t C_enc   = params->chunk_size_enc;
     const float   eps     = params->rms_norm_eps;
     const float   tgt_eps = model.hparams.f_norm_rms_eps;
+
+    // Resolve hidden-state source tensor: zero-copy device buffer when available,
+    // or automatic host input tensor fallback for CPU-only / event-less backends.
+    ggml_tensor * h_src = h_dev;
+    int32_t src_row0    = row0;
+    if (!h_src) {
+        res.h_host_in_t   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, n_rows);
+        ggml_set_input(res.h_host_in_t);
+        res.h_host_src    = h_host + (size_t) row0 * (size_t) D;
+        res.h_host_nbytes = (size_t) n_rows * (size_t) D * sizeof(float);
+        h_src             = res.h_host_in_t;
+        src_row0          = 0;
+    }
 
     res.n_eh       = seq.has_h_last ? n_rows : (n_rows - 1);
     const int32_t eh_src_idx = seq.eh_idx;
@@ -472,11 +503,11 @@ static ingest_build_result build_ingest_nodes(
             if (n_rows == 1) {
                 h_prev = seq.h_last;
             } else {
-                ggml_tensor * h_slice = ggml_view_2d(ctx, h_dev, D, n_rows - 1, h_dev->nb[1], (size_t) row0 * h_dev->nb[1]);
+                ggml_tensor * h_slice = ggml_view_2d(ctx, h_src, D, n_rows - 1, h_src->nb[1], (size_t) src_row0 * h_src->nb[1]);
                 h_prev = ggml_concat(ctx, seq.h_last, h_slice, 1);
             }
         } else {
-            h_prev = ggml_view_2d(ctx, h_dev, D, res.n_eh, h_dev->nb[1], (size_t) row0 * h_dev->nb[1]);
+            h_prev = ggml_view_2d(ctx, h_src, D, res.n_eh, h_src->nb[1], (size_t) src_row0 * h_src->nb[1]);
         }
 
         ggml_tensor * e_n    = build_rms_norm(ctx, e_new, blk->nextn.enorm, tgt_eps);
@@ -597,13 +628,19 @@ static ingest_build_result build_ingest_nodes(
         }
     }
 
-    ggml_tensor * h_tail = ggml_view_2d(ctx, h_dev, D, 1, h_dev->nb[1], (size_t) (row0 + n_rows - 1) * h_dev->nb[1]);
+    ggml_tensor * h_tail = ggml_view_2d(ctx, h_src, D, 1, h_src->nb[1], (size_t) (src_row0 + n_rows - 1) * h_src->nb[1]);
     ggml_build_forward_expand(gf, ggml_cpy(ctx, h_tail, seq.h_last));
     res.h_last_c = h_tail;
     return res;
 }
 
 } // namespace
+
+ggml_backend_t llama_dpulse_target_backend(const struct llama_context * ctx_tgt) {
+    if (!ctx_tgt) return nullptr;
+    const auto & model = ctx_tgt->get_model();
+    return pick_dpulse_backend(ctx_tgt, get_target_lm_head(model));
+}
 
 bool llama_dpulse_reset(
         struct llama_context       * ctx_tgt,
@@ -646,25 +683,28 @@ bool llama_dpulse_ingest(
         int32_t                      n_rows,
         const llama_token          * tokens) {
     if (!ctx_tgt || !params || !tokens || n_rows <= 0) return false;
-    ggml_tensor * h_dev = ctx_tgt->get_h_nextn_dev();
-    if (!h_dev) return false;
+    ggml_tensor * h_dev  = ctx_tgt->get_h_nextn_dev();
+    const float * h_host = h_dev ? nullptr : llama_get_embeddings_nextn(ctx_tgt);
+    if (!h_dev && !h_host) return false;
+
     const auto & model = ctx_tgt->get_model();
     const llama_layer * blk = get_target_mtp_layer(model);
     if (!blk) return false;
+
+    if (row0 < 0 || (h_dev && row0 + n_rows > h_dev->ne[1])) return false;
 
     std::lock_guard<std::mutex> lock(g_dpulse_mtx);
     auto & st  = get_or_init_state(ctx_tgt, params);
     auto & seq = get_or_alloc_seq(st, ctx_tgt, params, seq_id);
 
-    if (row0 < 0 || row0 + n_rows > h_dev->ne[1]) return false;
-
     ggml_init_params ip = { st.gmem.size(), st.gmem.data(), true };
     ggml_context * ctx = ggml_init(ip);
     ggml_cgraph * gf = ggml_new_graph_custom(ctx, 2048, false);
 
-    auto ir = build_ingest_nodes(ctx, gf, model, blk, h_dev, params, seq, row0, n_rows, tokens);
+    auto ir = build_ingest_nodes(ctx, gf, model, blk, h_dev, h_host, params, seq, row0, n_rows, tokens);
 
     const bool ok = exec_graph(st, gf, [&]() {
+        if (ir.h_host_in_t)   ggml_backend_tensor_set(ir.h_host_in_t,   ir.h_host_src,              0, ir.h_host_nbytes);
         if (ir.tok_ids_t)     ggml_backend_tensor_set(ir.tok_ids_t,     ir.tok_ids_host.data(),     0, ir.tok_ids_host.size() * sizeof(int32_t));
         if (ir.pos_coarse_t)  ggml_backend_tensor_set(ir.pos_coarse_t,  ir.pos_coarse_host.data(),  0, ir.pos_coarse_host.size() * sizeof(int32_t));
         if (ir.mask_coarse_t) ggml_backend_tensor_set(ir.mask_coarse_t, ir.mask_coarse_host.data(), 0, ir.mask_coarse_host.size() * sizeof(float));
@@ -709,8 +749,9 @@ int32_t llama_dpulse_step(
     auto & seq = *it->second;
 
     const bool do_ingest = (ingest_n_rows > 0 && ingest_tokens != nullptr);
-    ggml_tensor * h_dev = do_ingest ? ctx_tgt->get_h_nextn_dev() : nullptr;
-    if (do_ingest && (!h_dev || ingest_row0 < 0 || ingest_row0 + ingest_n_rows > h_dev->ne[1])) {
+    ggml_tensor * h_dev  = do_ingest ? ctx_tgt->get_h_nextn_dev() : nullptr;
+    const float * h_host = (do_ingest && !h_dev) ? llama_get_embeddings_nextn(ctx_tgt) : nullptr;
+    if (do_ingest && ((!h_dev && !h_host) || ingest_row0 < 0 || (h_dev && ingest_row0 + ingest_n_rows > h_dev->ne[1]))) {
         return 0;
     }
     if (!do_ingest && !seq.has_h_last) return 0;
@@ -746,7 +787,7 @@ int32_t llama_dpulse_step(
     int32_t       wcur     = seq.w_cur;
 
     if (do_ingest) {
-        ir       = build_ingest_nodes(ctx, gf, model, blk, h_dev, params, seq, ingest_row0, ingest_n_rows, ingest_tokens);
+        ir       = build_ingest_nodes(ctx, gf, model, blk, h_dev, h_host, params, seq, ingest_row0, ingest_n_rows, ingest_tokens);
         k_u_cur  = ir.k_u_cur;
         v_u_cur  = ir.v_u_cur;
         k_eh_cur = ir.k_eh_cur;
@@ -844,7 +885,7 @@ int32_t llama_dpulse_step(
         h_cur = h_out;
     }
 
-    // Single batched lm_head projection + GPU argmax for all K draft slots simultaneously
+    // Single batched lm_head projection + backend argmax for all K draft slots simultaneously
     ggml_tensor * logits = ggml_mul_mat(ctx, lm_head_w, h_all);
     ggml_tensor * argmax = ggml_argmax(ctx, logits);
     ggml_set_output(argmax);
@@ -866,6 +907,7 @@ int32_t llama_dpulse_step(
     const int32_t anc_i32 = (int32_t) anchor_tok;
     const bool ok = exec_graph(st, gf, [&]() {
         if (do_ingest) {
+            if (ir.h_host_in_t)   ggml_backend_tensor_set(ir.h_host_in_t,   ir.h_host_src,              0, ir.h_host_nbytes);
             if (ir.tok_ids_t)     ggml_backend_tensor_set(ir.tok_ids_t,     ir.tok_ids_host.data(),     0, ir.tok_ids_host.size() * sizeof(int32_t));
             if (ir.pos_coarse_t)  ggml_backend_tensor_set(ir.pos_coarse_t,  ir.pos_coarse_host.data(),  0, ir.pos_coarse_host.size() * sizeof(int32_t));
             if (ir.mask_coarse_t) ggml_backend_tensor_set(ir.mask_coarse_t, ir.mask_coarse_host.data(), 0, ir.mask_coarse_host.size() * sizeof(float));
