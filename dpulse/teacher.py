@@ -129,22 +129,19 @@ def _is_full_attention_layer(layer: nn.Module) -> bool:
 
 def _load_hf_text_model(model_name_or_path: str, hf_cfg: Any, dtype: torch.dtype, device_map: Any, trust_remote_code: bool):
     """Load any HF CausalLM or VLM text backbone (dropping vision tower to save VRAM, never loading MTP)."""
+    import importlib.util
+    has_accel = importlib.util.find_spec("accelerate") is not None
+    load_kwargs = dict(dtype=dtype, trust_remote_code=trust_remote_code)
+    if has_accel and device_map is not None:
+        load_kwargs["device_map"] = device_map
+
     try:
-        model = AutoModelForCausalLM.from_pretrained(
-            model_name_or_path,
-            dtype=dtype,
-            device_map=device_map,
-            trust_remote_code=trust_remote_code,
-        )
-    except (ValueError, KeyError):
-        # Fallback for VLM architectures like Qwen3_5ForConditionalGeneration / Gemma3ForConditionalGeneration
+        model = AutoModelForCausalLM.from_pretrained(model_name_or_path, **load_kwargs)
+    except (ValueError, KeyError) as e:
+        if "accelerate" in str(e).lower():
+            raise
         from transformers import AutoModelForImageTextToText
-        model = AutoModelForImageTextToText.from_pretrained(
-            model_name_or_path,
-            dtype=dtype,
-            device_map=device_map,
-            trust_remote_code=trust_remote_code,
-        )
+        model = AutoModelForImageTextToText.from_pretrained(model_name_or_path, **load_kwargs)
 
     # Discard unused vision encoder weights (text-only DPulse training) to reclaim VRAM
     dropped = []
@@ -158,6 +155,38 @@ def _load_hf_text_model(model_name_or_path: str, hf_cfg: Any, dtype: torch.dtype
     if dropped and torch.cuda.is_available():
         torch.cuda.empty_cache()
         print(f"[GenericHFTeacher] Freed unused multimodal modules: {dropped}", flush=True)
+
+    # Manual multi-GPU / single-GPU placement when accelerate is not installed
+    if not has_accel and torch.cuda.is_available():
+        n_gpus = torch.cuda.device_count()
+        if device_map == {"": 0} or n_gpus == 1:
+            model.to("cuda:0")
+        else:
+            root, layers, embed, norm, lm_head = _locate_backbone(model)
+            split = len(layers) // 2 + 2  # slightly more on GPU0 so GPU1 has extra headroom for adapter & AdamW
+            embed.to("cuda:0")
+            for i in range(split):
+                layers[i].to("cuda:0")
+            for i in range(split, len(layers)):
+                layers[i].to("cuda:1")
+            norm.to("cuda:1")
+            lm_head.to("cuda:1")
+            # Move rotary_emb / other buffers if present
+            if hasattr(root, "rotary_emb") and root.rotary_emb is not None:
+                root.rotary_emb.to("cuda:0")
+            def _move_to_gpu1(_mod, args, kwargs):
+                new_args = tuple(a.to("cuda:1", non_blocking=True) if torch.is_tensor(a) else a for a in args)
+                new_kwargs = {}
+                for k, v in kwargs.items():
+                    if torch.is_tensor(v):
+                        new_kwargs[k] = v.to("cuda:1", non_blocking=True)
+                    elif isinstance(v, tuple):
+                        new_kwargs[k] = tuple(x.to("cuda:1", non_blocking=True) if torch.is_tensor(x) else x for x in v)
+                    else:
+                        new_kwargs[k] = v
+                return new_args, new_kwargs
+            layers[split].register_forward_pre_hook(_move_to_gpu1, with_kwargs=True)
+            print(f"[GenericHFTeacher] Manual 2-GPU split (no accelerate): layers 0..{split-1} -> cuda:0, {split}..{len(layers)-1}+lm_head -> cuda:1", flush=True)
     return model
 
 
