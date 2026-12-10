@@ -185,7 +185,8 @@ def _load_hf_text_model(model_name_or_path: str, hf_cfg: Any, dtype: torch.dtype
                     else:
                         new_kwargs[k] = v
                 return new_args, new_kwargs
-            layers[split].register_forward_pre_hook(_move_to_gpu1, with_kwargs=True)
+            for i in range(split, len(layers)):
+                layers[i].register_forward_pre_hook(_move_to_gpu1, with_kwargs=True)
             print(f"[GenericHFTeacher] Manual 2-GPU split (no accelerate): layers 0..{split-1} -> cuda:0, {split}..{len(layers)-1}+lm_head -> cuda:1", flush=True)
     return model
 
