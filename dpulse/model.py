@@ -1,7 +1,20 @@
-"""DPulse-v2: Hierarchical Context Encoder + Recursive Latent Top-Down Adapter over Shared Qwen3.5 blk.32."""
+"""DPulse: Model-Agnostic, MTP-Free Hierarchical Autoregressive Speculative Draft Adapter (v3.5+).
 
-from dataclasses import dataclass
-from typing import Optional, Tuple, List
+Inspired by hierarchical autoregressive language modeling (PHOTON, arXiv:2512.20687):
+Reuses ONLY the original base model's own layers (NO MTP / NextN layer required!) and works
+across any causal Transformer architecture (Qwen3/3.5, Llama-3, Mistral, Gemma-2/3, DeepSeek, Phi, etc.):
+  1. Multi-Scale Target Feature Fusion over two intermediate backbone tap layers + final hidden state
+  2. Nonlinear Gated EH Fusion (Linear + F32 Residual Skips + SwiGLU refinement)
+  3. Low-Rate Context Chunker (C_enc=4) + Compact Coarse Context Encoder (F16 KV: 0.125 KB/tok)
+     + Context Converter expanding coarse latent state -> R=4 prefix vectors
+  4. Bounded Top-Down Recursive Latent Decoder (RecGen) reusing the ORIGINAL model's
+     final full-attention layer augmented with Attention LoRA and a Parallel SwiGLU FFN Adapter
+     over a fixed W=64 local window
+  5. Single batched lm_head projection (shared frozen target output_norm + lm_head)
+"""
+
+from dataclasses import dataclass, asdict, fields
+from typing import Optional, Tuple, List, Dict, Any
 import math
 import torch
 import torch.nn as nn
@@ -9,32 +22,140 @@ import torch.nn.functional as F
 
 
 @dataclass
-class DPulseV2Config:
+class DPulseConfig:
     target_model: str = "Qwen3.5-9B"
+    target_layer_idx: int = 31
+    tap_layers: Tuple[int, ...] = (8, 20)  # layer_inp indices (e.g. post blk.7, post blk.19)
     d_model: int = 4096
+    d_fuse: int = 512
+    eh_ff_dim: int = 1024                  # nonlinear SwiGLU refinement on EH fusion
     n_heads: int = 16
     n_kv_heads: int = 4
     head_dim: int = 256
     ff_dim: int = 12288
     n_rot: int = 64
     target_rope_theta: float = 10000000.0
-    # Hierarchical coarse encoder
-    d_coarse: int = 1024
+    # Target layer architectural traits (auto-detected by GenericHFTeacher / from_hf_config)
+    has_q_gate: bool = True                # True for Qwen3.5 gated Q; False for Llama/Qwen3/Mistral/Gemma
+    has_qk_norm: bool = True               # True for Qwen3/3.5, Gemma-3; False for Llama-3, Mistral
+    ffn_act: str = "swiglu"                # "swiglu" (Qwen/Llama/Mistral/DeepSeek) or "geglu" (Gemma-2/3)
+    eh_skip_e_init: float = 1.5            # Auto-calibrated to match target_layer native input RMS
+    eh_skip_h_init: float = 2.5
+    # Hierarchical coarse encoder (compact, 0.125 KB/tok in F16 = 32x smaller than MTP KV)
+    d_coarse: int = 512
     coarse_heads: int = 8
-    coarse_kv_heads: int = 4
-    coarse_head_dim: int = 128
-    coarse_ff_dim: int = 2048
+    coarse_kv_heads: int = 2
+    coarse_head_dim: int = 64
+    coarse_ff_dim: int = 1024
     n_coarse_layers: int = 1
     chunk_size_enc: int = 4
     prefix_len: int = 4
     local_win: int = 64
     coarse_rope_theta: float = 10000.0
-    # Recursive latent decoder adapter
+    # Recursive latent decoder adapter over frozen original target layer
     max_draft_k: int = 4
-    latent_ff_dim: int = 2048
-    lora_r_lat: int = 64
-    lora_alpha: float = 64.0
+    latent_ff_dim: int = 1536
+    lora_r_lat: int = 192                  # Attention LoRA rank (Q, K, V, O)
+    lora_alpha: float = 96.0
+    ffn_adapt_dim: int = 3072              # Parallel SwiGLU FFN Adapter on target layer
     rms_norm_eps: float = 1e-6
+
+    def to_dict(self) -> Dict[str, Any]:
+        d = asdict(self)
+        d["tap_layers"] = list(self.tap_layers)
+        return d
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "DPulseConfig":
+        valid = {f.name for f in fields(cls)}
+        clean = {k: v for k, v in d.items() if k in valid}
+        if "tap_layers" in clean and isinstance(clean["tap_layers"], list):
+            clean["tap_layers"] = tuple(int(x) for x in clean["tap_layers"])
+        return cls(**clean)
+
+    @classmethod
+    def from_hf_config(
+        cls,
+        hf_cfg: Any,
+        target_model: str = "",
+        target_layer_idx: Optional[int] = None,
+        tap_layers: Optional[Tuple[int, ...]] = None,
+        has_q_gate: Optional[bool] = None,
+        has_qk_norm: Optional[bool] = None,
+        **overrides: Any,
+    ) -> "DPulseConfig":
+        """Auto-build DPulseConfig from ANY Hugging Face PretrainedConfig (Llama, Qwen2/3/3.5, Mistral, Gemma, Phi, DeepSeek)."""
+        tcfg = getattr(hf_cfg, "text_config", hf_cfg)
+        n_layers = int(getattr(tcfg, "num_hidden_layers", getattr(tcfg, "n_layer", 32)))
+        d_model = int(getattr(tcfg, "hidden_size", getattr(tcfg, "n_embd", 4096)))
+        n_heads = int(getattr(tcfg, "num_attention_heads", getattr(tcfg, "n_head", 32)))
+        n_kv_heads = int(getattr(tcfg, "num_key_value_heads", n_heads))
+        head_dim = int(getattr(tcfg, "head_dim", d_model // n_heads))
+        ff_dim = int(getattr(tcfg, "intermediate_size", d_model * 3))
+        eps = float(getattr(tcfg, "rms_norm_eps", getattr(tcfg, "layer_norm_epsilon", 1e-6)))
+
+        # RoPE theta & partial rotary dimension
+        rope_params = getattr(tcfg, "rope_parameters", None) or {}
+        if isinstance(rope_params, dict):
+            rope_theta = float(rope_params.get("rope_theta", getattr(tcfg, "rope_theta", 1000000.0)))
+            partial_rot = float(rope_params.get("partial_rotary_factor", getattr(tcfg, "partial_rotary_factor", 1.0)))
+        else:
+            rope_theta = float(getattr(tcfg, "rope_theta", 1000000.0))
+            partial_rot = float(getattr(tcfg, "partial_rotary_factor", 1.0))
+        n_rot = max(16, int(round(head_dim * partial_rot)))
+
+        # Target layer (default: last full-attention layer)
+        if target_layer_idx is None:
+            layer_types = getattr(tcfg, "layer_types", None)
+            if isinstance(layer_types, (list, tuple)) and len(layer_types) == n_layers:
+                full_idxs = [i for i, lt in enumerate(layer_types) if "full" in str(lt).lower() or "attention" in str(lt).lower()]
+                target_layer_idx = full_idxs[-1] if full_idxs else n_layers - 1
+            else:
+                target_layer_idx = n_layers - 1
+
+        # Tap layers: two balanced intermediate layers (~25% and ~62.5% depth)
+        if tap_layers is None:
+            t0 = max(1, n_layers // 4)
+            t1 = max(t0 + 1, min(target_layer_idx - 1, (5 * n_layers) // 8))
+            tap_layers = (t0, t1)
+
+        mtype = str(getattr(tcfg, "model_type", getattr(hf_cfg, "model_type", ""))).lower()
+        if has_q_gate is None:
+            has_q_gate = "qwen3_5" in mtype or "qwen3.5" in mtype
+        if has_qk_norm is None:
+            has_qk_norm = any(k in mtype for k in ("qwen3", "gemma3", "olmo2"))
+        act_str = str(getattr(tcfg, "hidden_act", "silu")).lower()
+        ffn_act = "geglu" if "gelu" in act_str else "swiglu"
+
+        # Scale adapter dims sensibly with d_model while keeping Qwen3.5-9B (d=4096) exact defaults
+        ffn_adapt_dim = max(1536, min(4096, int(round(d_model * 0.75 / 256) * 256)))
+        eh_ff_dim = max(512, min(2048, int(round(d_model * 0.25 / 256) * 256)))
+        latent_ff_dim = max(768, min(2048, int(round(d_model * 0.375 / 256) * 256)))
+        lora_r = 192 if d_model >= 3072 else 128
+
+        kwargs = dict(
+            target_model=target_model or getattr(hf_cfg, "_name_or_path", mtype or "transformer"),
+            target_layer_idx=int(target_layer_idx),
+            tap_layers=tuple(int(x) for x in tap_layers),
+            d_model=d_model,
+            n_heads=n_heads,
+            n_kv_heads=n_kv_heads,
+            head_dim=head_dim,
+            ff_dim=ff_dim,
+            n_rot=n_rot,
+            target_rope_theta=rope_theta,
+            has_q_gate=bool(has_q_gate),
+            has_qk_norm=bool(has_qk_norm),
+            ffn_act=ffn_act,
+            eh_ff_dim=eh_ff_dim,
+            latent_ff_dim=latent_ff_dim,
+            lora_r_lat=lora_r,
+            lora_alpha=float(lora_r) * 0.5,
+            ffn_adapt_dim=ffn_adapt_dim,
+            rms_norm_eps=eps,
+        )
+        kwargs.update(overrides)
+        return cls(**kwargs)
 
 
 class RMSNorm(nn.Module):
@@ -73,7 +194,7 @@ def apply_partial_rope_neox(x: torch.Tensor, pos: torch.Tensor, n_rot: int, thet
 
 
 class CoarseBlock(nn.Module):
-    def __init__(self, cfg: DPulseV2Config):
+    def __init__(self, cfg: DPulseConfig):
         super().__init__()
         d = cfg.d_coarse
         self.nh = cfg.coarse_heads
@@ -113,7 +234,8 @@ class CoarseBlock(nn.Module):
         attn = attn.transpose(1, 2).contiguous().view(B, L, self.nh * self.hd)
         x = x + self.wo(attn)
         fn = self.ffn_norm(x)
-        x = x + self.w_down(F.silu(self.w_gate(fn)) * self.w_up(fn))
+        act = (F.silu(self.w_gate(fn).float()) * self.w_up(fn).float()).to(x.dtype)
+        x = x + self.w_down(act)
         return x
 
 
@@ -130,13 +252,92 @@ class LoRALinear(nn.Module):
         return self.up(self.down(x)) * self.scale
 
 
-class DPulseV2Adapter(nn.Module):
-    def __init__(self, cfg: DPulseV2Config):
+def _tgt_qkv(tgt_blk, x: torch.Tensor):
+    """Unified Q/K/V projection supporting both TargetLayerView and standard HF decoder layers."""
+    if hasattr(tgt_blk, "qkv_proj_fn"):
+        return tgt_blk.qkv_proj_fn(x)
+    attn = tgt_blk.self_attn
+    return attn.q_proj(x), attn.k_proj(x), attn.v_proj(x)
+
+
+def _tgt_kv(tgt_blk, x: torch.Tensor):
+    if hasattr(tgt_blk, "kv_proj_fn"):
+        return tgt_blk.kv_proj_fn(x)
+    attn = tgt_blk.self_attn
+    return attn.k_proj(x), attn.v_proj(x)
+
+
+def _tgt_o(tgt_blk, x: torch.Tensor):
+    if hasattr(tgt_blk, "o_proj_fn"):
+        return tgt_blk.o_proj_fn(x)
+    return tgt_blk.self_attn.o_proj(x)
+
+
+def _tgt_q_norm(tgt_blk, q: torch.Tensor, enabled: bool):
+    if not enabled:
+        return q
+    if hasattr(tgt_blk, "q_norm_fn"):
+        return tgt_blk.q_norm_fn(q)
+    qn = getattr(tgt_blk.self_attn, "q_norm", None)
+    return qn(q) if qn is not None else q
+
+
+def _tgt_k_norm(tgt_blk, k: torch.Tensor, enabled: bool):
+    if not enabled:
+        return k
+    if hasattr(tgt_blk, "k_norm_fn"):
+        return tgt_blk.k_norm_fn(k)
+    kn = getattr(tgt_blk.self_attn, "k_norm", None)
+    return kn(k) if kn is not None else k
+
+
+def _tgt_ffn(tgt_blk, fn: torch.Tensor, ffn_act: str) -> torch.Tensor:
+    if hasattr(tgt_blk, "ffn_fn"):
+        return tgt_blk.ffn_fn(fn)
+    mlp = tgt_blk.mlp
+    fg = mlp.gate_proj(fn).float()
+    fu = mlp.up_proj(fn).float()
+    act_fn = F.gelu if ffn_act == "geglu" else F.silu
+    act = (act_fn(fg) * fu).clamp(-30000.0, 30000.0).to(fn.dtype)
+    return mlp.down_proj(act)
+
+
+class DPulseAdapter(nn.Module):
+    """Model-Agnostic, MTP-Free DPulse Adapter (v3.5+) reusing the original model's frozen target layer."""
+
+    def __init__(self, cfg: DPulseConfig):
         super().__init__()
         self.cfg = cfg
         D = cfg.d_model
         Dc = cfg.d_coarse
+        Df = cfg.d_fuse
+        assert len(cfg.tap_layers) == 2
 
+        # 1. Multi-Scale Target Feature Fusion: [h_low, h_mid, h_high] -> f_t
+        self.fh_norm_0 = RMSNorm(D, cfg.rms_norm_eps)
+        self.fh_norm_1 = RMSNorm(D, cfg.rms_norm_eps)
+        self.fh_norm_h = RMSNorm(D, cfg.rms_norm_eps)
+        self.fh_norm_res = RMSNorm(D, cfg.rms_norm_eps)
+        self.fh_w0 = nn.Linear(D, Df, bias=False)
+        self.fh_w1 = nn.Linear(D, Df, bias=False)
+        self.fh_wh = nn.Linear(D, Df, bias=False)
+        self.fh_up = nn.Linear(Df, D, bias=False)
+        nn.init.zeros_(self.fh_up.weight)
+
+        # 2. Nonlinear Gated EH Fusion (MTP-free; residual skips calibrated to target layer native RMS)
+        self.eh_enorm = RMSNorm(D, cfg.rms_norm_eps)
+        self.eh_hnorm = RMSNorm(D, cfg.rms_norm_eps)
+        self.eh_proj = nn.Linear(D * 2, D, bias=False)
+        nn.init.normal_(self.eh_proj.weight, std=0.01)
+        self.eh_skip_e = nn.Parameter(torch.full((D,), cfg.eh_skip_e_init))
+        self.eh_skip_h = nn.Parameter(torch.full((D,), cfg.eh_skip_h_init))
+        self.eh_ff_norm = RMSNorm(D, cfg.rms_norm_eps)
+        self.eh_ff_gate = nn.Linear(D, cfg.eh_ff_dim, bias=False)
+        self.eh_ff_up = nn.Linear(D, cfg.eh_ff_dim, bias=False)
+        self.eh_ff_down = nn.Linear(cfg.eh_ff_dim, D, bias=False)
+        nn.init.zeros_(self.eh_ff_down.weight)
+
+        # 3. Context Chunker & Low-Rate Coarse Context Encoder (1/4 rate)
         self.eh_down_norm = RMSNorm(D, cfg.rms_norm_eps)
         self.eh_down = nn.Linear(D, Dc // 2, bias=False)
         self.chunker_proj = nn.Linear(cfg.chunk_size_enc * (Dc // 2), Dc, bias=False)
@@ -145,27 +346,51 @@ class DPulseV2Adapter(nn.Module):
 
         self.coarse_layers = nn.ModuleList([CoarseBlock(cfg) for _ in range(cfg.n_coarse_layers)])
 
+        # 4. Context Converter (R=4 prefix vectors)
         self.conv_in_norm = RMSNorm(Dc, cfg.rms_norm_eps)
         self.conv_proj = nn.Linear(Dc, cfg.prefix_len * D, bias=False)
         self.conv_out_norm = RMSNorm(D, cfg.rms_norm_eps)
         self.coarse_attn_bias = nn.Parameter(torch.full((cfg.n_heads,), -4.0))
 
+        # 5. Recursive Latent Embedding Predictor (RecGen)
         self.lat_in_norm = RMSNorm(D, cfg.rms_norm_eps)
         self.lat_gate = nn.Linear(D, cfg.latent_ff_dim, bias=False)
         self.lat_up = nn.Linear(D, cfg.latent_ff_dim, bias=False)
         self.lat_down = nn.Linear(cfg.latent_ff_dim, D, bias=False)
+        nn.init.normal_(self.lat_down.weight, std=0.005)
         self.lat_slot_emb = nn.Parameter(torch.randn(cfg.max_draft_k, D) * 0.01)
         self.eh_slot_bias = nn.Parameter(torch.zeros(cfg.max_draft_k, D))
 
+        # 6. Attention LoRA (Q, K, V, O) + Parallel SwiGLU FFN Adapter on frozen original target layer
         r, a = cfg.lora_r_lat, cfg.lora_alpha
-        self.lora_q = LoRALinear(D, cfg.n_heads * cfg.head_dim * 2, r, a)
+        q_out_dim = cfg.n_heads * cfg.head_dim * (2 if cfg.has_q_gate else 1)
+        self.lora_q = LoRALinear(D, q_out_dim, r, a)
         self.lora_k = LoRALinear(D, cfg.n_kv_heads * cfg.head_dim, r, a)
         self.lora_v = LoRALinear(D, cfg.n_kv_heads * cfg.head_dim, r, a)
         self.lora_o = LoRALinear(cfg.n_heads * cfg.head_dim, D, r, a)
-        self.lora_gate = LoRALinear(D, cfg.ff_dim, r, a)
-        self.lora_up = LoRALinear(D, cfg.ff_dim, r, a)
-        self.lora_down = LoRALinear(cfg.ff_dim, D, r, a)
-        self.lora_slot_gate = nn.Parameter(torch.tensor([0.0] + [1.0] * (cfg.max_draft_k - 1)))
+        self.lora_slot_gate = nn.Parameter(torch.ones(cfg.max_draft_k))
+
+        self.ffn_ad_gate = nn.Linear(D, cfg.ffn_adapt_dim, bias=False)
+        self.ffn_ad_up = nn.Linear(D, cfg.ffn_adapt_dim, bias=False)
+        self.ffn_ad_down = nn.Linear(cfg.ffn_adapt_dim, D, bias=False)
+        nn.init.zeros_(self.ffn_ad_down.weight)
+
+    def fuse_target_hidden(self, h_low: torch.Tensor, h_mid: torch.Tensor, h_high: torch.Tensor) -> torch.Tensor:
+        z = (
+            self.fh_w0(self.fh_norm_0(h_low))
+            + self.fh_w1(self.fh_norm_1(h_mid))
+            + self.fh_wh(self.fh_norm_h(h_high))
+        )
+        return self.fh_norm_res(h_high) + self.fh_up(F.silu(z.float()).to(h_high.dtype))
+
+    def fuse_eh(self, e: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
+        en = self.eh_enorm(e)
+        hn = self.eh_hnorm(h)
+        out = self.eh_proj(torch.cat([en, hn], dim=-1))
+        out = out + en * self.eh_skip_e.to(en.dtype) + hn * self.eh_skip_h.to(hn.dtype)
+        fn = self.eh_ff_norm(out)
+        act = (F.silu(self.eh_ff_gate(fn).float()) * self.eh_ff_up(fn).float()).clamp(-30000.0, 30000.0).to(out.dtype)
+        return out + self.eh_ff_down(act)
 
     def encode_coarse_sequence(self, eh_seq: torch.Tensor) -> torch.Tensor:
         B, T, _ = eh_seq.shape
@@ -190,36 +415,48 @@ class DPulseV2Adapter(nn.Module):
         return self.conv_out_norm(h.view(*orig, self.cfg.prefix_len, self.cfg.d_model))
 
     def predict_latent_emb(self, h_j: torch.Tensor, slot_idx: int) -> torch.Tensor:
-        x = self.lat_in_norm(h_j) + self.lat_slot_emb[slot_idx].to(h_j.dtype)
-        return self.lat_down(F.silu(self.lat_gate(x)) * self.lat_up(x))
+        with torch.amp.autocast("cuda", enabled=False):
+            x = self.lat_in_norm(h_j.float()) + self.lat_slot_emb[slot_idx].float()
+            act = F.silu(F.linear(x, self.lat_gate.weight.float())) * F.linear(x, self.lat_up.weight.float())
+            return F.linear(act, self.lat_down.weight.float()).to(h_j.dtype)
 
-    def blk32_kv_project(self, x: torch.Tensor, pos: torch.Tensor, mtp_blk) -> Tuple[torch.Tensor, torch.Tensor]:
+    def target_blk_kv_pre_rope(self, x: torch.Tensor, tgt_blk) -> Tuple[torch.Tensor, torch.Tensor]:
         B, L, _ = x.shape
         cfg = self.cfg
-        an = mtp_blk.input_layernorm(x)
-        k = mtp_blk.self_attn.k_proj(an).view(B, L, cfg.n_kv_heads, cfg.head_dim)
-        v = mtp_blk.self_attn.v_proj(an).view(B, L, cfg.n_kv_heads, cfg.head_dim)
-        k = mtp_blk.self_attn.k_norm(k).transpose(1, 2)
+        an = tgt_blk.input_layernorm(x)
+        k_base, v_base = _tgt_kv(tgt_blk, an)
+        k = (k_base + self.lora_k(an)).view(B, L, cfg.n_kv_heads, cfg.head_dim)
+        v = (v_base + self.lora_v(an)).view(B, L, cfg.n_kv_heads, cfg.head_dim)
+        k = _tgt_k_norm(tgt_blk, k, cfg.has_qk_norm).transpose(1, 2)
         v = v.transpose(1, 2)
-        k = apply_partial_rope_neox(k, pos, cfg.n_rot, cfg.target_rope_theta)
         return k, v
 
-    def blk32_step_with_lora(self, x_q, pos_q, k_ctx, v_ctx, ctx_mask, slot_idx, mtp_blk, mtp_norm):
+    def target_blk_kv_project(self, x: torch.Tensor, pos: torch.Tensor, tgt_blk) -> Tuple[torch.Tensor, torch.Tensor]:
+        k, v = self.target_blk_kv_pre_rope(x, tgt_blk)
+        k = apply_partial_rope_neox(k, pos, self.cfg.n_rot, self.cfg.target_rope_theta)
+        return k, v
+
+    def target_blk_step_with_lora(self, x_q, pos_q, k_ctx, v_ctx, ctx_mask, slot_idx, tgt_blk, out_norm):
         B = x_q.shape[0]
         cfg = self.cfg
         g = self.lora_slot_gate[slot_idx].to(x_q.dtype)
-        an = mtp_blk.input_layernorm(x_q)
+        an = tgt_blk.input_layernorm(x_q)
 
-        q_full = mtp_blk.self_attn.q_proj(an) + g * self.lora_q(an)
-        k_cur  = mtp_blk.self_attn.k_proj(an) + g * self.lora_k(an)
-        v_cur  = mtp_blk.self_attn.v_proj(an) + g * self.lora_v(an)
+        q_base, k_base, v_base = _tgt_qkv(tgt_blk, an)
+        q_full = q_base + g * self.lora_q(an)
+        k_cur  = k_base + g * self.lora_k(an)
+        v_cur  = v_base + g * self.lora_v(an)
 
-        q_full = q_full.view(B, 1, cfg.n_heads, cfg.head_dim * 2)
-        q, gate = torch.chunk(q_full, 2, dim=-1)
-        gate = gate.reshape(B, 1, cfg.n_heads * cfg.head_dim)
+        if cfg.has_q_gate:
+            q_full = q_full.view(B, 1, cfg.n_heads, cfg.head_dim * 2)
+            q, gate = torch.chunk(q_full, 2, dim=-1)
+            gate = gate.reshape(B, 1, cfg.n_heads * cfg.head_dim)
+        else:
+            q = q_full.view(B, 1, cfg.n_heads, cfg.head_dim)
+            gate = None
 
-        q = mtp_blk.self_attn.q_norm(q).transpose(1, 2)
-        k_cur = mtp_blk.self_attn.k_norm(k_cur.view(B, 1, cfg.n_kv_heads, cfg.head_dim)).transpose(1, 2)
+        q = _tgt_q_norm(tgt_blk, q, cfg.has_qk_norm).transpose(1, 2)
+        k_cur = _tgt_k_norm(tgt_blk, k_cur.view(B, 1, cfg.n_kv_heads, cfg.head_dim), cfg.has_qk_norm).transpose(1, 2)
         v_cur = v_cur.view(B, 1, cfg.n_kv_heads, cfg.head_dim).transpose(1, 2)
 
         q = apply_partial_rope_neox(q, pos_q, cfg.n_rot, cfg.target_rope_theta)
@@ -229,8 +466,11 @@ class DPulseV2Adapter(nn.Module):
         v_all = torch.cat([v_ctx, v_cur], dim=2)
         Lall = k_all.shape[2]
         n_rep = cfg.n_heads // cfg.n_kv_heads
-        k_exp = k_all[:, :, None, :, :].expand(B, cfg.n_kv_heads, n_rep, Lall, cfg.head_dim).reshape(B, cfg.n_heads, Lall, cfg.head_dim)
-        v_exp = v_all[:, :, None, :, :].expand(B, cfg.n_kv_heads, n_rep, Lall, cfg.head_dim).reshape(B, cfg.n_heads, Lall, cfg.head_dim)
+        if n_rep > 1:
+            k_exp = k_all[:, :, None, :, :].expand(B, cfg.n_kv_heads, n_rep, Lall, cfg.head_dim).reshape(B, cfg.n_heads, Lall, cfg.head_dim)
+            v_exp = v_all[:, :, None, :, :].expand(B, cfg.n_kv_heads, n_rep, Lall, cfg.head_dim).reshape(B, cfg.n_heads, Lall, cfg.head_dim)
+        else:
+            k_exp, v_exp = k_all, v_all
 
         scores = torch.matmul(q.float(), k_exp.float().transpose(-2, -1)) * (1.0 / math.sqrt(cfg.head_dim))
         self_zero = torch.zeros((B, ctx_mask.shape[1], 1, 1), device=scores.device, dtype=torch.float32)
@@ -238,58 +478,91 @@ class DPulseV2Adapter(nn.Module):
 
         attn = torch.matmul(F.softmax(scores, dim=-1).to(v_exp.dtype), v_exp)
         attn = attn.transpose(1, 2).contiguous().view(B, 1, cfg.n_heads * cfg.head_dim)
-        attn = attn * torch.sigmoid(gate)
+        if gate is not None:
+            attn = attn * torch.sigmoid(gate.float()).to(attn.dtype)
 
-        h = x_q + (mtp_blk.self_attn.o_proj(attn) + g * self.lora_o(attn))
-        fn = mtp_blk.post_attention_layernorm(h)
-        fg = mtp_blk.mlp.gate_proj(fn) + g * self.lora_gate(fn)
-        fu = mtp_blk.mlp.up_proj(fn)   + g * self.lora_up(fn)
-        act = F.silu(fg) * fu
-        h = h + (mtp_blk.mlp.down_proj(act) + g * self.lora_down(act))
-        return mtp_norm(h).squeeze(1), k_cur, v_cur
+        h = x_q + (_tgt_o(tgt_blk, attn) + g * self.lora_o(attn))
+        fn = tgt_blk.post_attention_layernorm(h)
 
-    def forward_anchors(self, eh_seq, h_tgt, emb_seq, anchors: List[int], k_draft: int,
-                        mtp_blk, mtp_fc, mtp_enorm, mtp_hnorm, mtp_norm):
+        # Frozen original target-layer FFN + Parallel Trainable SwiGLU FFN Adapter
+        fd_base = _tgt_ffn(tgt_blk, fn, cfg.ffn_act)
+        ad_act = (F.silu(self.ffn_ad_gate(fn).float()) * self.ffn_ad_up(fn).float()).clamp(-30000.0, 30000.0).to(x_q.dtype)
+        fd_ad = self.ffn_ad_down(ad_act)
+
+        h = h + fd_base + fd_ad
+        return out_norm(h).squeeze(1), k_cur, v_cur
+
+    def forward_anchors(
+        self,
+        h_low: torch.Tensor,
+        h_mid: torch.Tensor,
+        h_high: torch.Tensor,
+        emb_seq: torch.Tensor,
+        anchors: List[int],
+        k_draft: int,
+        tgt_blk,
+        out_norm,
+    ):
         cfg = self.cfg
         R, W, C_enc = cfg.prefix_len, cfg.local_win, cfg.chunk_size_enc
-        device, dtype = eh_seq.device, eh_seq.dtype
+        device, dtype = h_high.device, h_high.dtype
         Na = len(anchors)
 
+        f_seq = self.fuse_target_hidden(h_low, h_mid, h_high)
+        eh_seq = self.fuse_eh(emb_seq[:, 1:, :], f_seq[:, :-1, :])
+
+        k_eh_all, v_eh_all = self.target_blk_kv_pre_rope(eh_seq, tgt_blk)
+
         x_coarse_all = self.encode_coarse_sequence(eh_seq)
-        u_list, win_list, pos_kv_list, mask_list = [], [], [], []
+        u_list, k_win_list, v_win_list, mask_list = [], [], [], []
+        zero_kv = torch.zeros((cfg.n_kv_heads, W, cfg.head_dim), device=device, dtype=k_eh_all.dtype)
         for p in anchors:
             n_hist = p - 1
             g = n_hist // C_enc
             u_list.append(self.convert_coarse(x_coarse_all[0, g]))
             w_cur = min(n_hist, W)
-            w_slice = eh_seq[0, n_hist - w_cur : n_hist, :] if w_cur > 0 else torch.zeros((0, cfg.d_model), device=device, dtype=dtype)
-            w_pad = torch.cat([w_slice, torch.zeros((W - w_cur, cfg.d_model), device=device, dtype=dtype)], dim=0) if w_cur < W else w_slice
-            win_list.append(w_pad)
-            pos_kv_list.append(list(range(R + W)))
+            if w_cur > 0:
+                ks = k_eh_all[0, :, n_hist - w_cur : n_hist, :]
+                vs = v_eh_all[0, :, n_hist - w_cur : n_hist, :]
+                if w_cur < W:
+                    ks = torch.cat([ks, zero_kv[:, : W - w_cur, :]], dim=1)
+                    vs = torch.cat([vs, zero_kv[:, : W - w_cur, :]], dim=1)
+            else:
+                ks, vs = zero_kv, zero_kv
+            k_win_list.append(ks)
+            v_win_list.append(vs)
             m = torch.full((cfg.n_heads, 1, R + W), float("-inf"), device=device, dtype=torch.float32)
             m[:, :, :R] = self.coarse_attn_bias.view(cfg.n_heads, 1, 1).float()
             if w_cur > 0:
                 m[:, :, R : R + w_cur] = 0.0
             mask_list.append(m)
 
-        ctx_x = torch.cat([torch.stack(u_list, dim=0), torch.stack(win_list, dim=0)], dim=1)
-        pos_kv = torch.tensor(pos_kv_list, device=device, dtype=torch.long)
+        u_stack = torch.stack(u_list, dim=0)
+        pos_u = torch.arange(R, device=device, dtype=torch.long)
+        k_u, v_u = self.target_blk_kv_project(u_stack, pos_u, tgt_blk)
+
+        k_win = torch.stack(k_win_list, dim=0)
+        v_win = torch.stack(v_win_list, dim=0)
+        pos_win = torch.arange(R, R + W, device=device, dtype=torch.long)
+        k_win = apply_partial_rope_neox(k_win, pos_win, cfg.n_rot, cfg.target_rope_theta)
+
+        k_ctx = torch.cat([k_u, k_win], dim=2)
+        v_ctx = torch.cat([v_u, v_win], dim=2)
         ctx_mask = torch.stack(mask_list, dim=0)
-        k_ctx, v_ctx = self.blk32_kv_project(ctx_x, pos_kv, mtp_blk)
 
         base_q_pos = torch.tensor([R + min(p - 1, W) for p in anchors], device=device, dtype=torch.long)
         anc_t = torch.tensor(anchors, device=device, dtype=torch.long)
         e_cur = emb_seq[0, anc_t, :]
-        h_cur = h_tgt[0, anc_t - 1, :]
+        h_cur = f_seq[0, anc_t - 1, :]
 
         h_preds, e_hats = [], []
         for j in range(k_draft):
             if j > 0:
                 e_cur = self.predict_latent_emb(h_cur, j)
                 e_hats.append(e_cur)
-            eh_j = mtp_fc(torch.cat([mtp_enorm(e_cur), mtp_hnorm(h_cur)], dim=-1)) + self.eh_slot_bias[j].to(h_cur.dtype)
-            h_next, k_s, v_s = self.blk32_step_with_lora(
-                eh_j.unsqueeze(1), (base_q_pos + j).unsqueeze(1), k_ctx, v_ctx, ctx_mask, j, mtp_blk, mtp_norm
+            eh_j = self.fuse_eh(e_cur, h_cur) + self.eh_slot_bias[j].to(h_cur.dtype)
+            h_next, k_s, v_s = self.target_blk_step_with_lora(
+                eh_j.unsqueeze(1), (base_q_pos + j).unsqueeze(1), k_ctx, v_ctx, ctx_mask, j, tgt_blk, out_norm
             )
             h_preds.append(h_next)
             k_ctx = torch.cat([k_ctx, k_s], dim=2)

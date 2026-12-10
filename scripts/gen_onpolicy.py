@@ -46,6 +46,8 @@ def main():
     ap.add_argument("--slots-per-gpu", type=int, default=4)
     ap.add_argument("--gpus", default="0,1")
     ap.add_argument("--mix-chat", action="store_true")
+    ap.add_argument("--ctx-per-slot", type=int, default=2048)
+    ap.add_argument("--max-prompt-chars", type=int, default=1500)
     args = ap.parse_args()
 
     items = []
@@ -81,7 +83,7 @@ def main():
                 args.server_bin,
                 "-m", args.model,
                 "-ngl", "99",
-                "-c", str(2048 * args.slots_per_gpu),
+                "-c", str(args.ctx_per_slot * args.slots_per_gpu),
                 "-np", str(args.slots_per_gpu),
                 "--port", str(port),
                 "--host", "127.0.0.1",
@@ -107,12 +109,13 @@ def main():
                     prompt = raw_p
                 # Mix 75% greedy (exact match to greedy eval) + 25% temp=0.6 (richer token diversity)
                 temp = 0.0 if (idx % 4 != 3) else 0.6
+                p_cut = prompt[: args.max_prompt_chars]
                 try:
-                    comp, ntok = complete_one(port, prompt[:1500], args.n_predict, temp)
-                    return idx, it["domain"], prompt[:1500], comp, ntok
+                    comp, ntok = complete_one(port, p_cut, args.n_predict, temp)
+                    return idx, it["domain"], p_cut, comp, ntok
                 except Exception as e:
                     print(f"[Gen warn] idx={idx} skipped: {e}", flush=True)
-                    return idx, it["domain"], prompt[:1500], "", 0
+                    return idx, it["domain"], p_cut, "", 0
 
             max_workers = len(ports) * args.slots_per_gpu
             with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:

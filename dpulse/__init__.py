@@ -1,4 +1,11 @@
-"""DPulse: Hierarchical Autoregressive Speculative Decoding Adapter for Qwen3.5-9B."""
-from .model import DPulseV2Adapter, DPulseV2Config
+from .model import DPulseConfig, DPulseAdapter
+from .teacher import GenericHFTeacher, TargetLayerView
+from .runtime_ref import DPulseInferenceEngine
 
-__all__ = ["DPulseV2Adapter", "DPulseV2Config"]
+__all__ = [
+    "DPulseConfig",
+    "DPulseAdapter",
+    "GenericHFTeacher",
+    "TargetLayerView",
+    "DPulseInferenceEngine",
+]
