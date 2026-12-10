@@ -52,6 +52,7 @@ class DPulseConfig:
     prefix_len: int = 4
     local_win: int = 64
     coarse_rope_theta: float = 10000.0
+    coarse_attn_bias_init: float = -4.0    # Use -1.0 for new long-context training (20x stronger coarse gradients!)
     # Recursive latent decoder adapter over frozen original target layer
     max_draft_k: int = 4
     latent_ff_dim: int = 1536
@@ -152,6 +153,9 @@ class DPulseConfig:
             lora_r_lat=lora_r,
             lora_alpha=float(lora_r) * 0.5,
             ffn_adapt_dim=ffn_adapt_dim,
+            local_win=256,
+            coarse_rope_theta=500000.0,
+            coarse_attn_bias_init=-1.0,
             rms_norm_eps=eps,
         )
         kwargs.update(overrides)
@@ -350,7 +354,7 @@ class DPulseAdapter(nn.Module):
         self.conv_in_norm = RMSNorm(Dc, cfg.rms_norm_eps)
         self.conv_proj = nn.Linear(Dc, cfg.prefix_len * D, bias=False)
         self.conv_out_norm = RMSNorm(D, cfg.rms_norm_eps)
-        self.coarse_attn_bias = nn.Parameter(torch.full((cfg.n_heads,), -4.0))
+        self.coarse_attn_bias = nn.Parameter(torch.full((cfg.n_heads,), cfg.coarse_attn_bias_init))
 
         # 5. Recursive Latent Embedding Predictor (RecGen)
         self.lat_in_norm = RMSNorm(D, cfg.rms_norm_eps)
