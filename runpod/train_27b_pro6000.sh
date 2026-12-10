@@ -166,7 +166,9 @@ python3 -u "${SCRIPT_DIR}/scripts/train_dpulse.py" \
     --min-lr "${MIN_LR}" \
     --weight-decay 0.02 \
     --slot-weights "1.6,1.4,0.8,0.4" \
+    --local-win 256 \
     --coarse-rope-theta 500000.0 \
+    --coarse-lr-mult 2.0 \
     --eval-every 100 \
     2>&1 | tee "${WORK_DIR}/logs/${RUN_NAME}.log"
 

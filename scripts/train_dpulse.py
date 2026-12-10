@@ -211,6 +211,12 @@ def main():
     ap.add_argument("--eh-ff-dim", type=int, default=0, help="Override EH SwiGLU dim (0 = auto)")
     ap.add_argument("--coarse-rope-theta", type=float, default=500000.0,
                     help="Coarse encoder RoPE base theta (500000.0 recommended for 2K-128K long context)")
+    ap.add_argument("--local-win", type=int, default=0,
+                    help="Override local sliding window W (0 = keep config default; e.g. 256 for long context)")
+    ap.add_argument("--reset-coarse-bias", type=float, default=None,
+                    help="If set (e.g. -1.0), re-initialize coarse_attn_bias even when warm-starting from --init-ckpt")
+    ap.add_argument("--coarse-lr-mult", type=float, default=1.0,
+                    help="Learning rate multiplier for coarse encoder / converter / coarse_attn_bias parameters")
     ap.add_argument("--single-gpu", action="store_true", help="Place teacher and adapter on cuda:0 (for 48-96GB GPUs)")
     ap.add_argument("--dtype", default="bf16", choices=["bf16", "fp16"])
     ap.add_argument("--no-calibrate-skips", action="store_true")
@@ -259,12 +265,25 @@ def main():
         cfg = DPulseConfig.from_dict(st["config"])
         if args.coarse_rope_theta > 0:
             cfg.coarse_rope_theta = args.coarse_rope_theta
+        if args.local_win > 0:
+            cfg.local_win = args.local_win
         adapter = DPulseAdapter(cfg).to(device=teacher.train_device, dtype=torch.float32)
         adapter.load_state_dict(st["model"])
-        print(f"[Init] Warm-started from {args.init_ckpt} (coarse_rope_theta={cfg.coarse_rope_theta})", flush=True)
+        if args.reset_coarse_bias is not None:
+            with torch.no_grad():
+                adapter.coarse_attn_bias.fill_(float(args.reset_coarse_bias))
+        print(
+            f"[Init] Warm-started from {args.init_ckpt} (W={cfg.local_win}, "
+            f"coarse_rope_theta={cfg.coarse_rope_theta}, coarse_bias={adapter.coarse_attn_bias.mean().item():.2f})",
+            flush=True,
+        )
     else:
         if args.coarse_rope_theta > 0:
             cfg.coarse_rope_theta = args.coarse_rope_theta
+        if args.local_win > 0:
+            cfg.local_win = args.local_win
+        if args.reset_coarse_bias is not None:
+            cfg.coarse_attn_bias_init = float(args.reset_coarse_bias)
         adapter = DPulseAdapter(cfg).to(device=teacher.train_device, dtype=torch.float32)
 
     n_params = sum(p.numel() for p in adapter.parameters())
@@ -275,7 +294,20 @@ def main():
         sw_list.append(sw_list[-1] * 0.6)
     slot_w = torch.tensor(sw_list, device=teacher.train_device, dtype=torch.float32)
 
-    opt = torch.optim.AdamW(adapter.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=args.weight_decay)
+    coarse_prefixes = ("eh_down", "chunker", "coarse_", "conv_")
+    coarse_params, base_params = [], []
+    for n, p in adapter.named_parameters():
+        if not p.requires_grad:
+            continue
+        if any(n.startswith(pre) for pre in coarse_prefixes):
+            coarse_params.append(p)
+        else:
+            base_params.append(p)
+    param_groups = [
+        {"params": base_params, "lr": args.lr, "lr_mult": 1.0},
+        {"params": coarse_params, "lr": args.lr * args.coarse_lr_mult, "lr_mult": args.coarse_lr_mult},
+    ]
+    opt = torch.optim.AdamW(param_groups, lr=args.lr, betas=(0.9, 0.95), weight_decay=args.weight_decay)
     use_scaler = (args.dtype == "fp16")
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
@@ -345,7 +377,7 @@ def main():
                 step += 1
                 lr_now = get_lr(step)
                 for pg in opt.param_groups:
-                    pg["lr"] = lr_now
+                    pg["lr"] = lr_now * pg.get("lr_mult", 1.0)
                 if use_scaler:
                     scaler.unscale_(opt)
                 torch.nn.utils.clip_grad_norm_(adapter.parameters(), 1.0)
