@@ -84,8 +84,8 @@ def compute_batch_loss(
     ids = torch.tensor([ids_list], device=dev, dtype=torch.long)
     # Anchor-only lm_head: skip materializing [1, L, V] full logits -> ~2x faster & ~2GB less VRAM on 2K-4K & 27B!
     h_low, h_mid, h_high, emb = teacher.forward_hidden(ids)
-    adt = next(adapter.parameters()).dtype
-    h_low, h_mid, h_high, emb = h_low.to(adt), h_mid.to(adt), h_high.to(adt), emb.to(adt)
+    tdt = teacher.dtype
+    h_low, h_mid, h_high, emb = h_low.to(tdt), h_mid.to(tdt), h_high.to(tdt), emb.to(tdt)
 
     h_preds, e_hats = adapter.forward_anchors(
         h_low, h_mid, h_high, emb, anchors, k_draft, teacher.tgt_blk, teacher.final_norm
@@ -152,9 +152,10 @@ def evaluate(
         anchors = sample_anchors(len(ids), n_anchors, k_draft, rng)
         if not anchors:
             continue
-        _, kl_v, _, _, sa = compute_batch_loss(
-            adapter, teacher, ids, anchors, k_draft, slot_w, 0.0, 0.0
-        )
+        with torch.amp.autocast("cuda", dtype=teacher.dtype, enabled=teacher.train_device.type == "cuda"):
+            _, kl_v, _, _, sa = compute_batch_loss(
+                adapter, teacher, ids, anchors, k_draft, slot_w, 0.0, 0.0
+            )
         kls.append(kl_v)
         for j, a in enumerate(sa):
             accs[j].append(a)
