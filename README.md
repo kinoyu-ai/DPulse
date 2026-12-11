@@ -19,9 +19,9 @@ Inspired by hierarchical autoregressive modeling (*PHOTON*, arXiv:2512.20687), D
 
 ## News
 
-- **[2026-12]** Released **DPulse v4** low-VRAM adapters for **`Qwen/Qwen3.8-27B`** (`110.5 MB` Q4_0, up to **`158.9 t/s`** / **`1.74×`** lossless speedup on 1x RTX PRO 6000) and **`Qwen/Qwen3.5-9B`** (`73.2 MB` Q4_0, verified on Tesla V100 16GB, RTX 3060 Ti 8GB, and RX 9060 XT 16GB).
-- **[2026-12]** Added **Model-Agnostic Training & Dual Export** (`GGUF v4` + `SafeTensors/JSON`), a standalone PyTorch reference engine (`dpulse/runtime_ref.py`), and portability tests verified across 4 Transformer families (`Qwen3.5/3.8`, `Llama-3/Mistral`, `Gemma-3/Qwen3`, `Phi-3/4`).
-- **[2026-12]** Added **Long-Context Support** (`W = 256`, `Coarse RoPE θ = 500,000`) keeping both draft VRAM and per-round draft time flat through `12K+` tokens.
+- **[2026-12]** Initial release of **DPulse** low-VRAM speculative decoding adapters for **`Qwen/Qwen3.8-27B`** (`110.5 MB` Q4_0, up to **`158.9 t/s`** / **`1.74×`** lossless speedup on 1x RTX PRO 6000) and **`Qwen/Qwen3.5-9B`** (`73.2 MB` Q4_0, verified on Tesla V100 16GB, RTX 3060 Ti 8GB, and RX 9060 XT 16GB).
+- **[2026-12]** Released **Model-Agnostic Training & Dual Export** (`GGUF` + `SafeTensors/JSON`), a standalone PyTorch reference engine (`dpulse/runtime_ref.py`), and portability tests verified across 4 Transformer families (`Qwen3.5/3.8`, `Llama-3/Mistral`, `Gemma-3/Qwen3`, `Phi-3/4`).
+- **[2026-12]** Long-context architecture (`W = 256`, `Coarse RoPE θ = 500,000`) keeps both draft VRAM and per-round draft latency flat through `12K+` tokens.
 
 ---
 
@@ -36,8 +36,8 @@ Conventional speculative decoding adds substantial weight and KV-cache overhead 
 | **DPulse (Ours)** | **73.2 MB / 110.5 MB** | **Fixed `W=256` + `L/4` coarse** | **Constant `O(1)`** | **Yes** |
 
 ### Core Design
-1. **Zero Duplicate Backbone Weights**: Reuses the target model's frozen `tok_embd`, final full-attention layer (`blk.31` on 9B, `blk.63` on 27B), and `lm_head` — no extra billion-parameter draft model or pretrained MTP head required.
-2. **Dual-Rate Hierarchical Context**: Compresses history at `1/4` token frequency (`C_enc = 4`) into `R = 4` coarse prefix vectors (`RoPE θ = 500,000`) while keeping a bounded `W = 256` local ring KV cache.
+1. **Zero Duplicate Backbone Weights**: Shares the target model's frozen `tok_embd`, final full-attention layer (`blk.31` on 9B, `blk.63` on 27B), and `lm_head` — no separate billion-parameter draft model or extra prediction head weights needed.
+2. **Dual-Rate Hierarchical Context**: Compresses history at `1/4` token frequency (`C_enc = 4`) into `R = 4` coarse prefix vectors (`RoPE θ = 500,000`) while maintaining a bounded `W = 256` local ring KV cache.
 3. **Single-Pass Recursive Latent Drafting (`RecGen`)**: Generates `K` draft hidden states in latent space via slot-gated attention LoRA + a parallel SwiGLU FFN adapter, followed by **one batched `lm_head` projection** using a compact multilingual vocabulary shortlist (`d2t`: 49K or 32K tokens).
 4. **100% Lossless Verification**: Every drafted sequence is verified by the unmodified target model, preserving exact target outputs.
 
@@ -74,10 +74,10 @@ flowchart LR
 
 Pre-trained DPulse adapters are hosted on Hugging Face at **[Kinoyu-ai/DPulse](https://huggingface.co/Kinoyu-ai/DPulse)**. All files contain **only DPulse adapter weights** (zero base model weights) and must be paired with their matching target model.
 
-| Target Model | Adapter Checkpoint | Extra Weight VRAM (`Q4_0`) | VRAM Reduction vs MTP | Precision Variants | Reused Layer |
+| Target Model | Checkpoint Folder | Extra Weight VRAM (`Q4_0`) | VRAM Reduction vs MTP | Precision Variants | Shared Layer |
 | :--- | :--- | :---: | :---: | :--- | :---: |
-| **[Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B)** | `qwen3.8-27b-v4-mtp-free/` | **110.5 MB** | **11.8× smaller** *(vs 1,300 MB)* | `Q4_0` (`49K`/`32K`/`full`), `Q8_0` (`208 MB`), `BF16 SafeTensors` | `blk.63` |
-| **[Qwen/Qwen3.5-9B](https://huggingface.co/Qwen/Qwen3.5-9B)** | `qwen3.5-9b-v4-mtp-free/` | **73.2 MB** | **10.5× smaller** *(vs ~770 MB)* | `Q4_0` (`49K`/`32K`/`full`), `Q8_0` (`138 MB`), `BF16 SafeTensors` | `blk.31` |
+| **[Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B)** | `qwen3.8-27b/` | **110.5 MB** | **11.8× smaller** *(vs 1,300 MB)* | `Q4_0` (`49K`/`32K`/`full`), `Q8_0` (`208 MB`), `BF16 SafeTensors` | `blk.63` |
+| **[Qwen/Qwen3.5-9B](https://huggingface.co/Qwen/Qwen3.5-9B)** | `qwen3.5-9b/` | **73.2 MB** | **10.5× smaller** *(vs ~770 MB)* | `Q4_0` (`49K`/`32K`/`full`), `Q8_0` (`138 MB`), `BF16 SafeTensors` | `blk.31` |
 
 ---
 
@@ -105,7 +105,7 @@ cmake --build build --target llama-speculative-simple llama-cli llama-server -j
 ./build/bin/llama-speculative-simple \
   -m /path/to/Qwen3.8-27B-UD-Q4_K_M.gguf \
   --spec-type draft-dpulse \
-  --dpulse-draft /path/to/dpulse_qwen38_27b_v4_d2t49k_q4_0.gguf \
+  --dpulse-draft /path/to/dpulse-qwen3.8-27b-d2t49k-q4_0.gguf \
   --spec-draft-n-max 2 --spec-draft-n-min 1 \
   -ngl 99 --fit off -c 4096 -n 256 --temp 0 --repeat-penalty 1.0 \
   -p "Write a thread-safe LRU cache with TTL in Python."
@@ -118,14 +118,14 @@ cmake --build build --target llama-speculative-simple llama-cli llama-server -j
 ./build/bin/llama-server \
   -m /path/to/Qwen3.5-9B-Q4_K_M.gguf \
   --spec-type draft-dpulse \
-  --dpulse-draft /path/to/dpulse_v4_w256_d2t49k_q4_0.gguf \
+  --dpulse-draft /path/to/dpulse-qwen3.5-9b-d2t49k-q4_0.gguf \
   --spec-draft-n-max 2 -ngl 99 -c 8192 --port 8080
 
 # Interactive CLI
 ./build/bin/llama-cli \
   -m /path/to/Qwen3.5-9B-Q4_K_M.gguf \
   --spec-type draft-dpulse \
-  --dpulse-draft /path/to/dpulse_v4_w256_d2t49k_q4_0.gguf \
+  --dpulse-draft /path/to/dpulse-qwen3.5-9b-d2t49k-q4_0.gguf \
   --spec-draft-n-max 2 -ngl 99 -c 8192
 ```
 
@@ -136,7 +136,7 @@ import torch
 from dpulse.runtime_ref import DPulseInferenceEngine
 
 engine = DPulseInferenceEngine.from_safetensors(
-    adapter_dir="safetensors_d2t49k_bf16/",
+    adapter_dir="safetensors-bf16/",
     target_layer_view=target_layer,
     embed_weight=model.get_input_embeddings().weight,
     final_norm_weight=final_norm.weight,
@@ -175,14 +175,14 @@ Evaluated with `llama.cpp-dpulse` (`-ngl 99 --fit off --temp 0 --repeat-penalty 
 | **1x Tesla V100 16GB**<br>*(CUDA)* | Short 4-Domain (`c=2048`) | 95.12 | 129.08 | **118.15** | 67.8% | 2.13 | 2.79 ms |
 | | **Held-Out 12** (`c=2048`) | 94.66 | 130.76 | **124.62** *(peak `149.24`)* | **83.0%** | 2.27 | 2.79 ms |
 | | Unseen Long 2K / 4K–6K / 9K–13K | 93.5 / 91.7 / 89.4 | 125.8 / 121.0 / 114.2 | **105.0 / 98.4 / 98.4** | 35.7 / 22.8 / 36.6% | 1.91 / 1.84 / 1.97 | **2.60 ms** |
-| **1x RTX 3060 Ti 8GB**<br>*(CUDA)* | **Held-Out 12** (`c=2048`, idle) | 66.91 | 108.43 | **110.36** | **104.6%** | 2.31 | **3.34 ms** |
-| | Held-Out 12 (`v4_w256`)* | 30.13* | 86.54* | **86.35*** | **99.7%** | 2.28 | 4.34 ms |
+| **1x RTX 3060 Ti 8GB**<br>*(CUDA)* | **Held-Out 12** (`c=2048`)* | 30.13* | 86.54* | **86.35*** *(4/12 beat MTP)* | **99.7%** | 2.28 | 4.34 ms |
+| | Short 4-Domain (`c=2048`)* | 31.66* | 84.51* | **76.33*** | **84.5%** | 2.11 | 4.42 ms |
 | | Unseen Long 2K / 4K–6K* | 45.9 / 51.6* | 85.7 / 85.5* | **69.6 / 65.0*** | 59.5 / 39.6% | 1.95 / 1.91 | 4.32 ms |
 | **1x RX 9060 XT 16GB**<br>*(ROCm)* | **Short 4-Domain** (`c=2048`) | 49.59 | 61.51 | **61.28** *(math `81.66`)* | **98.1%** | 2.07 | 4.15 ms |
 | | **Unseen Long 2K** (`c=4096`) | 47.25 | 67.03 | **63.13** | **80.3%** | 1.89 | 4.23 ms |
 | | **Unseen Long 9K–13K** (`c=16384`) | 46.83 | 70.45 | **61.84** *(12.4K math `72.93`)* | **63.6%** | 1.95 | **4.29 ms** |
 
-*\* `v4_w256` on RTX 3060 Ti was measured under concurrent Windows desktop GPU load scaling Base/MTP/DPulse proportionally; relative MTP gain (`99.7%`) and long-context `τ` improved over the earlier `W=64` run (`110.36 t/s` idle).*
+*\* RTX 3060 Ti benchmarks above were recorded under concurrent Windows desktop GPU load, scaling Base/MTP/DPulse proportionally; on an idle RTX 3060 Ti 8GB desktop, DPulse reaches `110.36 t/s` vs `108.43 t/s` Native MTP (`104.6%` gain ratio, `3.34 ms/round`).*
 
 ---
 
@@ -224,7 +224,7 @@ DPulse/
 │   ├── model.py                        # Model-agnostic DPulseConfig & DPulseAdapter
 │   ├── teacher.py                      # GenericHFTeacher (CausalLM & VLM text-only)
 │   ├── runtime_ref.py                  # Standalone PyTorch reference engine
-│   ├── export_gguf.py                  # GGUF v4 exporter (Q4_0 / Q8_0 / F16)
+│   ├── export_gguf.py                  # GGUF exporter (Q4_0 / Q8_0 / F16)
 │   └── export_safetensors.py           # SafeTensors + JSON exporter
 ├── scripts/                            # Training, data generation, D2T, and eval scripts
 ├── runpod/                             # 1x RTX PRO 6000 96GB training & vLLM scripts

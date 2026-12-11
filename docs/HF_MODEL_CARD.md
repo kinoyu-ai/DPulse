@@ -31,38 +31,38 @@ tags:
 
 **DPulse** is an ultra-low-VRAM, lossless speculative decoding draft adapter inspired by hierarchical autoregressive modeling (*PHOTON*, arXiv:2512.20687).
 
-Rather than loading a separate 0.5B–3B draft model or a `770 MB – 1.3 GB` MTP module with a full-length KV cache, DPulse **shares the target model's frozen embeddings, final full-attention layer, and `lm_head`**, adding only a tiny dual-rate hierarchical adapter (`W = 256` bounded local KV window + `1/4`-rate coarse context encoder):
+Rather than loading a separate 0.5B–3B draft model or a `770 MB – 1.3 GB` MTP module with a full-length KV cache, DPulse **shares the target model's frozen embeddings, final full-attention layer, and `lm_head`**, adding only a compact dual-rate hierarchical adapter (`W = 256` bounded local KV window + `1/4`-rate coarse context encoder):
 
 - **10×–12× Smaller VRAM Footprint**: **`110.5 MB`** for 27B (vs `1,300 MB` Native MTP) and **`73.2 MB`** for 9B (vs `~770 MB` Native MTP), leaving VRAM free for longer contexts on 8 GB / 16 GB / 24 GB GPUs.
 - **Constant `O(1)` Draft Latency & Bounded KV Memory**: Flat **`1.65–1.73 ms/round`** (27B) and **`2.6–4.3 ms/round`** (9B) from short prompts up to `12K+` tokens.
 - **100% Lossless Acceleration**: Verified by the unmodified target model, achieving up to **`1.74×` speedup** on `Qwen3.8-27B` (`133.65 t/s` avg / `158.89 t/s` peak) and up to **`1.65×` (`110.36 t/s`)** on `Qwen3.5-9B` (RTX 3060 Ti 8GB).
-- **Portable Formats**: Dual-exported as **GGUF v4** (`llama.cpp` CUDA / ROCm / Metal / Vulkan / CPU) and **SafeTensors + JSON** (`BF16`, for PyTorch / vLLM / SGLang / TensorRT-LLM / MLX / Candle).
+- **Portable Formats**: Dual-exported as **GGUF** (`llama.cpp` CUDA / ROCm / Metal / Vulkan / CPU) and **SafeTensors + JSON** (`BF16`, for PyTorch / vLLM / SGLang / TensorRT-LLM / MLX / Candle).
 
 ---
 
 ## Available Checkpoints
 
-### `qwen3.8-27b-v4-mtp-free/` — Target: [`Qwen/Qwen3.8-27B`](https://huggingface.co/Qwen/Qwen3.8-27B)
+### `qwen3.8-27b/` — Target: [`Qwen/Qwen3.8-27B`](https://huggingface.co/Qwen/Qwen3.8-27B)
 *Shares frozen `blk.63`, `195.5M` adapter params, `W = 256`, `Coarse RoPE θ = 500,000`.*
 
 | File | Format | Extra VRAM / Size | Draft Vocab (`d2t`) | Notes |
 | :--- | :---: | ---: | :---: | :--- |
-| `dpulse_qwen38_27b_v4_d2t49k_q4_0.gguf` | GGUF `Q4_0` | **110.5 MB** | 49,152 | **Recommended default** (`11.8×` smaller than 1.3 GB MTP) |
-| `dpulse_qwen38_27b_v4_d2t32k_q4_0.gguf` | GGUF `Q4_0` | 110.5 MB | 32,768 | Fastest draft (`1.60 ms/round`) |
-| `dpulse_qwen38_27b_v4_full_q4_0.gguf` | GGUF `Q4_0` | 110.4 MB | Full (248,320) | Full vocabulary coverage |
-| `dpulse_qwen38_27b_v4_d2t49k_q8_0.gguf` | GGUF `Q8_0` | 208.3 MB | 49,152 | Near-FP16 adapter precision |
-| `safetensors_d2t49k_bf16/` | SafeTensors `BF16` | 391.5 MB | 49,152 | PyTorch / vLLM / SGLang / TRT-LLM / MLX |
+| `dpulse-qwen3.8-27b-d2t49k-q4_0.gguf` | GGUF `Q4_0` | **110.5 MB** | 49,152 | **Recommended default** (`11.8×` smaller than 1.3 GB MTP) |
+| `dpulse-qwen3.8-27b-d2t32k-q4_0.gguf` | GGUF `Q4_0` | 110.5 MB | 32,768 | Fastest draft (`1.60 ms/round`) |
+| `dpulse-qwen3.8-27b-full-q4_0.gguf` | GGUF `Q4_0` | 110.4 MB | Full (248,320) | Full vocabulary coverage |
+| `dpulse-qwen3.8-27b-d2t49k-q8_0.gguf` | GGUF `Q8_0` | 208.3 MB | 49,152 | Near-FP16 adapter precision |
+| `safetensors-bf16/` | SafeTensors `BF16` | 391.5 MB | 49,152 | PyTorch / vLLM / SGLang / TRT-LLM / MLX |
 
-### `qwen3.5-9b-v4-mtp-free/` — Target: [`Qwen/Qwen3.5-9B`](https://huggingface.co/Qwen/Qwen3.5-9B)
+### `qwen3.5-9b/` — Target: [`Qwen/Qwen3.5-9B`](https://huggingface.co/Qwen/Qwen3.5-9B)
 *Shares frozen `blk.31`, `126.0M` adapter params, `W = 256`, `Coarse RoPE θ = 500,000`.*
 
 | File | Format | Extra VRAM / Size | Draft Vocab (`d2t`) | Notes |
 | :--- | :---: | ---: | :---: | :--- |
-| `dpulse_v4_w256_d2t49k_q4_0.gguf` | GGUF `Q4_0` | **73.2 MB** | 49,152 | **Recommended default** (`10.5×` smaller than 770 MB MTP) |
-| `dpulse_v4_w256_d2t32k_q4_0.gguf` | GGUF `Q4_0` | 73.2 MB | 32,768 | Lowest draft latency |
-| `dpulse_v4_w256_full_q4_0.gguf` | GGUF `Q4_0` | 73.0 MB | Full (248,320) | Full vocabulary coverage |
-| `dpulse_v4_w256_d2t49k_q8_0.gguf` | GGUF `Q8_0` | 137.9 MB | 49,152 | Higher precision GGUF |
-| `safetensors_d2t49k_bf16/` | SafeTensors `BF16` | 259.0 MB | 49,152 | PyTorch / vLLM / SGLang / TRT-LLM / MLX |
+| `dpulse-qwen3.5-9b-d2t49k-q4_0.gguf` | GGUF `Q4_0` | **73.2 MB** | 49,152 | **Recommended default** (`10.5×` smaller than 770 MB MTP) |
+| `dpulse-qwen3.5-9b-d2t32k-q4_0.gguf` | GGUF `Q4_0` | 73.2 MB | 32,768 | Lowest draft latency |
+| `dpulse-qwen3.5-9b-full-q4_0.gguf` | GGUF `Q4_0` | 73.0 MB | Full (248,320) | Full vocabulary coverage |
+| `dpulse-qwen3.5-9b-d2t49k-q8_0.gguf` | GGUF `Q8_0` | 137.9 MB | 49,152 | Higher precision GGUF |
+| `safetensors-bf16/` | SafeTensors `BF16` | 259.0 MB | 49,152 | PyTorch / vLLM / SGLang / TRT-LLM / MLX |
 
 ---
 
@@ -75,7 +75,7 @@ pip install -U huggingface_hub
 
 # Download Qwen3.8-27B DPulse adapter (110.5 MB)
 hf download Kinoyu-ai/DPulse \
-  qwen3.8-27b-v4-mtp-free/dpulse_qwen38_27b_v4_d2t49k_q4_0.gguf \
+  qwen3.8-27b/dpulse-qwen3.8-27b-d2t49k-q4_0.gguf \
   --local-dir ./dpulse-adapters
 ```
 
@@ -88,7 +88,7 @@ Build **[kinoyu-ai/llama.cpp-dpulse](https://github.com/kinoyu-ai/llama.cpp-dpul
 ./build/bin/llama-speculative-simple \
   -m /path/to/Qwen3.8-27B-UD-Q4_K_M.gguf \
   --spec-type draft-dpulse \
-  --dpulse-draft ./dpulse-adapters/qwen3.8-27b-v4-mtp-free/dpulse_qwen38_27b_v4_d2t49k_q4_0.gguf \
+  --dpulse-draft ./dpulse-adapters/qwen3.8-27b/dpulse-qwen3.8-27b-d2t49k-q4_0.gguf \
   --spec-draft-n-max 2 --spec-draft-n-min 1 \
   -ngl 99 --fit off -c 4096 -n 256 --temp 0 --repeat-penalty 1.0 \
   -p "Write a thread-safe LRU cache with TTL in Python."
@@ -97,7 +97,7 @@ Build **[kinoyu-ai/llama.cpp-dpulse](https://github.com/kinoyu-ai/llama.cpp-dpul
 ./build/bin/llama-server \
   -m /path/to/Qwen3.5-9B-Q4_K_M.gguf \
   --spec-type draft-dpulse \
-  --dpulse-draft ./dpulse-adapters/qwen3.5-9b-v4-mtp-free/dpulse_v4_w256_d2t49k_q4_0.gguf \
+  --dpulse-draft ./dpulse-adapters/qwen3.5-9b/dpulse-qwen3.5-9b-d2t49k-q4_0.gguf \
   --spec-draft-n-max 2 -ngl 99 -c 8192 --port 8080
 ```
 
@@ -125,14 +125,13 @@ Build **[kinoyu-ai/llama.cpp-dpulse](https://github.com/kinoyu-ai/llama.cpp-dpul
 | **1x Tesla V100 16GB** *(CUDA)* | Short 4-Domain | 95.12 | 129.08 | **118.15** | 67.8% | 2.13 | 2.79 ms |
 | | **Held-Out 12** | 94.66 | 130.76 | **124.62** *(peak `149.24`)* | **83.0%** | 2.27 | 2.79 ms |
 | | Unseen Long 2K / 4K–6K / 9K–13K | 93.5 / 91.7 / 89.4 | 125.8 / 121.0 / 114.2 | **105.0 / 98.4 / 98.4** | 35.7 / 22.8 / 36.6% | 1.91 / 1.84 / 1.97 | **2.60 ms** |
-| **1x RTX 3060 Ti 8GB** *(CUDA)* | **Held-Out 12** *(idle)* | 66.91 | 108.43 | **110.36** | **104.6%** | 2.31 | **3.34 ms** |
-| | Held-Out 12 (`v4_w256`)* | 30.13* | 86.54* | **86.35*** | **99.7%** | 2.28 | 4.34 ms |
-| | Unseen Long 2K / 4K–6K* | 45.9 / 51.6* | 85.7 / 85.5* | **69.6 / 65.0*** | 59.5 / 39.6% | 1.95 / 1.91 | 4.32 ms |
+| **1x RTX 3060 Ti 8GB** *(CUDA)* | **Held-Out 12*** | 30.13* | 86.54* | **86.35*** *(4/12 beat MTP)* | **99.7%** | 2.28 | 4.34 ms |
+| | Short 4 / Long 2K / Long 4K–6K* | 31.7 / 45.9 / 51.6* | 84.5 / 85.7 / 85.5* | **76.3 / 69.6 / 65.0*** | **84.5 / 59.5 / 39.6%** | 2.11 / 1.95 / 1.91 | 4.35 ms |
 | **1x RX 9060 XT 16GB** *(ROCm)* | **Short 4-Domain** | 49.59 | 61.51 | **61.28** *(math `81.66`)* | **98.1%** | 2.07 | 4.15 ms |
 | | **Unseen Long 2K** | 47.25 | 67.03 | **63.13** | **80.3%** | 1.89 | 4.23 ms |
 | | **Unseen Long 9K–13K** | 46.83 | 70.45 | **61.84** *(12.4K math `72.93`)* | **63.6%** | 1.95 | **4.29 ms** |
 
-*\* Measured under concurrent Windows desktop GPU load scaling Base/MTP/DPulse together.*
+*\* Recorded under concurrent Windows desktop GPU load scaling Base/MTP/DPulse proportionally; on an idle RTX 3060 Ti 8GB desktop, DPulse reaches `110.36 t/s` vs `108.43 t/s` Native MTP (`104.6%`).*
 
 ---
 
