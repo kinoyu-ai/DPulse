@@ -38,6 +38,10 @@ Rather than loading a separate 0.5B–3B draft model or a `770 MB – 1.3 GB` MT
 - **100% Lossless Acceleration**: Verified by the unmodified target model, achieving up to **`1.74×` speedup** on `Qwen3.8-27B` (`133.65 t/s` avg / `158.89 t/s` peak) and up to **`1.65×` (`110.36 t/s`)** on `Qwen3.5-9B` (RTX 3060 Ti 8GB).
 - **Portable Formats**: Dual-exported as **GGUF** (`llama.cpp` CUDA / ROCm / Metal / Vulkan / CPU) and **SafeTensors + JSON** (`BF16`, for PyTorch / vLLM / SGLang / TensorRT-LLM / MLX / Candle).
 
+<p align="center">
+  <img src="assets/dpulse-architecture.png" alt="DPulse Architecture" width="100%" />
+</p>
+
 ---
 
 ## Available Checkpoints

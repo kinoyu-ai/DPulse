@@ -41,32 +41,9 @@ Conventional speculative decoding adds substantial weight and KV-cache overhead 
 3. **Single-Pass Recursive Latent Drafting (`RecGen`)**: Generates `K` draft hidden states in latent space via slot-gated attention LoRA + a parallel SwiGLU FFN adapter, followed by **one batched `lm_head` projection** using a compact multilingual vocabulary shortlist (`d2t`: 49K or 32K tokens).
 4. **100% Lossless Verification**: Every drafted sequence is verified by the unmodified target model, preserving exact target outputs.
 
-```mermaid
-flowchart LR
-    subgraph Target["Frozen Target LLM (Shared Weights)"]
-        T1["Target Verify (K+1 tokens)"] --> T2["Multi-Scale Taps + Final Hidden h"]
-        T3["Frozen tok_embd"]
-        T4["Frozen Final Full-Attn Layer"]
-        T5["Frozen lm_head (d2t sliced)"]
-    end
-
-    subgraph DPulse["DPulse Adapter (73 MB / 110 MB VRAM)"]
-        EH["Gated EH Feature Fusion"]
-        COARSE["1/4-Rate Coarse Encoder<br/>(C_enc=4 → R=4 prefix KV)"]
-        LOCAL["Fixed Local Ring KV<br/>(W=256, O(1) VRAM)"]
-        RECGEN["Recursive Latent Decoder<br/>(Slot LoRA + Parallel SwiGLU)"]
-        HEAD["1× Batched lm_head + Argmax"]
-    end
-
-    T2 --> EH
-    T3 --> EH
-    EH --> COARSE --> RECGEN
-    EH --> LOCAL --> RECGEN
-    T4 -. shared .-> RECGEN
-    RECGEN --> HEAD
-    T5 -. shared .-> HEAD
-    HEAD -->|"K Draft Tokens"| T1
-```
+<p align="center">
+  <img src="assets/dpulse-architecture.png" alt="DPulse Architecture" width="100%" />
+</p>
 
 ---
 
