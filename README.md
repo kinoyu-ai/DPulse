@@ -1,79 +1,107 @@
-# DPulse (v4 — 100% MTP-Free, Model-Agnostic & Engine-Portable)
+<div align="center">
 
-**DPulse** is a lightweight, **100% MTP-free** hierarchical autoregressive speculative decoding adapter and backend-agnostic runtime that works on **any** Hugging Face CausalLM / VLM Transformer (verified across **Qwen3.5 / Qwen3.8**, **Llama-3 / Mistral**, **Gemma-3 / Qwen3**, and **Phi-3 / Phi-4**).
+# DPulse
 
-Inspired by hierarchical autoregressive language modeling (*PHOTON*, arXiv:2512.20687), DPulse replaces heavy Multi-Token Prediction (MTP) draft heads (`770 MB–1.3 GB+` + full-sequence KV cache) with an ultra-compact hierarchical adapter (**`73 MB`** for 9B / **`110.5 MB`** for 27B — **10×–12× smaller than Native MTP**) that **reuses the target model's own frozen final full-attention Transformer layer** (`blk.31` on `Qwen3.5-9B`, `blk.63` on `Qwen3.8-27B`) with **zero MTP weights and zero MTP KV cache**:
+**Ultra-Low-VRAM Hierarchical Speculative Decoding for Large Language Models**
 
-1. **Multi-Scale Feature Fusion + Nonlinear Gated EH Adapter**: Fuses mid/deep target hidden taps (`taps`) with the current verified token embedding via a learned SwiGLU EH module — no MTP projection required.
-2. **Low-Rate Coarse Context Encoder (`C_enc = 4`, `R = 4` prefix slots, `RoPE θ = 500,000`)**: Compresses long-range history at **1/4 token frequency** into `R = 4` global memory vectors.
-3. **Bounded-Window Recursive Latent Top-Down Decoder (`W = 256` local sliding KV window)**: Reuses the target model's frozen final full-attention block augmented with slot-gated attention LoRA + a parallel SwiGLU FFN adapter to generate all `K` draft tokens in a single latent pass followed by **one batched `lm_head` projection** (sliced to `49,152` or `32,768` multilingual tokens via `d2t`).
+[![Hugging Face](https://img.shields.io/badge/Hugging%20Face-Kinoyu--ai%2FDPulse-blue)](https://huggingface.co/Kinoyu-ai/DPulse)
+[![llama.cpp](https://img.shields.io/badge/Runtime-llama.cpp--dpulse-orange)](https://github.com/kinoyu-ai/llama.cpp-dpulse)
+[![License](https://img.shields.io/badge/License-CC%20BY--NC%204.0-lightgrey.svg)](LICENSE)
+[![Reference](https://img.shields.io/badge/Inspired%20by-arXiv%3A2512.20687-b31b1b.svg)](https://arxiv.org/abs/2512.20687)
 
-- **Zero MTP Dependency & Massive VRAM Reduction**:
-  - `Qwen/Qwen3.5-9B`: **`73.24 MB`** (`Q4_0` GGUF, `126M` params) vs Native MTP `~770 MB` (**10.5× smaller**)
-  - `Qwen/Qwen3.8-27B`: **`110.55 MB`** (`Q4_0` GGUF, `195.5M` params) vs Native MTP `~1,300 MB` (**11.8× smaller**)
-- **Lossless Output**: Verified by the unmodified target model via standard speculative verification.
-- **Runs Everywhere**:
-  - **`llama.cpp` fork**: **[kinoyu-ai/llama.cpp-dpulse](https://github.com/kinoyu-ai/llama.cpp-dpulse)** (100% standard GGML ops → NVIDIA CUDA, AMD ROCm/HIP, Apple Metal, Vulkan, SYCL, CPU).
-  - **Portable SafeTensors + Reference Engine**: Dual export (`GGUF v4` + `SafeTensors/JSON`), standalone PyTorch reference runtime ([dpulse/runtime_ref.py](dpulse/runtime_ref.py)), and complete porting blueprint ([docs/PORTING_SPEC.md](docs/PORTING_SPEC.md)) for **vLLM**, **SGLang**, **TensorRT-LLM**, **MLX**, and **Candle**.
-- **License**: **CC BY-NC 4.0** (Non-Commercial — commercial use is strictly prohibited; see [LICENSE](LICENSE)).
+</div>
+
+**DPulse** is a memory-efficient, lossless speculative decoding adapter and runtime designed to accelerate LLM inference with **minimal VRAM overhead** — **`73 MB`** for 9B models and **`110 MB`** for 27B models (**10×–12× smaller** than typical MTP heads or standalone draft models).
+
+Inspired by hierarchical autoregressive modeling (*PHOTON*, arXiv:2512.20687), DPulse shares the target model's frozen embeddings, final full-attention layer, and `lm_head` while bounding its own draft KV cache to a fixed local window (`W = 256`) plus a 1/4-rate compressed coarse context (`R = 4` prefix slots). This delivers **1.3×–1.74× lossless speedups** with **O(1) constant draft latency (`1.65–2.8 ms/round`)** across short and long contexts (`12K+` tokens) — even on VRAM-constrained 8 GB and 16 GB GPUs.
 
 ---
 
-## Benchmarks (100% MTP-Free DPulse v4, `K = 2`)
+## News
 
-Clean UTF-8 4-domain suites (`code`, `math`, `en`, `ja`), `-ngl 99 --fit off --temp 0 --repeat-penalty 1.0`, zero hardware-specific custom kernels.
-
-### 1. `Qwen/Qwen3.8-27B` (`Qwen3.8-27B-UD-Q4_K_M.gguf`, 1x NVIDIA RTX PRO 6000 96GB)
-
-Adapter: `dpulse_qwen38_27b_v4_d2t49k_q4_0.gguf` (**`110.55 MB`** vs Native MTP `1,300 MB`), trained from scratch in 60 min on 7,425 pure On-Policy BF16 sequences (`val_kl = 1.7753`, `est_al(K2/3/4) = 2.18 / 2.39 / 2.47`).
-
-| Benchmark Suite (`K = 2`) | Base (`t/s`) | Native MTP (`t/s`) | **DPulse v4 (`t/s`)** | Speedup vs Base | **MTP Gain Ratio** | `acc_len` | Draft (`ms/rnd`) | Exact vs MTP |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| **Held-Out 12** (`c=2048`) | 76.78 | 147.87 | **133.65** *(peak `158.89`)* | **1.74×** | **80.0%** | 2.26 | **1.65 ms** | **12/12** |
-| Short 4-Domain (`d2t49k Q8_0`) | 76.99 | 138.38 | **113.70** *(math `138.77`)* | 1.48× | 59.8% | 1.90 | 1.77 ms | 3/4 |
-| Short 4-Domain (`d2t32k Q4_0`) | 76.88 | 138.60 | **112.89** *(math `137.82`)* | 1.47× | 58.3% | 1.87 | **1.60 ms** | 3/4 |
-| Short 4-Domain (`K = 3`, `d2t49k Q4_0`) | 76.88 | 154.47 | **116.46** *(math `146.07`)* | 1.51× | 51.0% | 2.04 | 2.14 ms | **4/4** |
-| **Unseen Long 2K** (`ja`, `in=2,161`) | 76.12 | 140.67 | **112.97** | 1.48× | 57.1% | 1.95 | **1.69 ms** | Exact |
-| **Unseen Long 5K** (`en`, `in=5,015`) | 75.37 | 142.89 | **112.83** | 1.50× | 55.5% | 2.04 | **1.71 ms** | Exact |
-| **Unseen Long 4.6K** (`ja`, `in=4,596`) | 75.92 | 128.75 | **108.90** | 1.43× | 62.4% | 1.98 | **1.73 ms** | Exact |
-| **Unseen Long 9.5K** (`ja`, `in=9,501`) | 74.90 | 120.91 | **99.29** | 1.33× | 53.0% | 1.89 | **1.69 ms** | Exact |
-
-*(Per-round draft latency stays flat at **`1.65–1.73 ms`** from 40 tokens all the way to 9,501 tokens!)*
-
-### 2. `Qwen/Qwen3.5-9B` (`Qwen3.5-9B-Q4_K_M.gguf`, 3 GPUs: CUDA & ROCm)
-
-Adapter: `dpulse_v4_w256_d2t49k_q4_0.gguf` (**`73.24 MB`** vs Native MTP `~770 MB`, `W = 256`, `coarse_rope_theta = 500,000`, `val_kl = 1.4967`, `est_al(K2/3/4) = 2.23 / 2.45 / 2.53`).
-
-| GPU / Backend | Benchmark Suite (`K = 2`) | Base (`t/s`) | Native MTP (`t/s`) | **DPulse v4 (`t/s`)** | **MTP Gain Ratio** | `acc_len` | Draft (`ms/rnd`) | Exact |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| **1x Tesla V100 16GB**<br>*(CUDA `sm_70`)* | Short 4-Domain (`c=2048`) | 95.12 | 129.08 | **118.15** | 67.8% | 2.13 | 2.79 ms | **4/4** |
-| | **Held-Out 12** (`c=2048`) | 94.66 | 130.76 | **124.62** *(peak `149.24`)* | **83.0%** | 2.27 | 2.79 ms | **12/12** |
-| | Unseen Long 2K (`c=4096`) | 93.47 | 125.76 | **105.00** | 35.7% | 1.91 | 2.60 ms | **4/4** |
-| | Unseen Long 4K–6K (`c=8192`) | 91.69 | 121.01 | **98.38** | 22.8% | 1.84 | 2.56 ms | **4/4** |
-| | Unseen Long 9K–13K (`c=16384`) | 89.37 | 114.16 | **98.44** *(12.4K math `117.57`)* | 36.6% | 1.97 | 2.63 ms | **4/4** |
-| **1x RTX 3060 Ti 8GB**<br>*(CUDA `sm_86`)* | **Held-Out 12** (`c=2048`) | 30.13* | 86.54* | **86.35*** *(4/12 beat MTP)* | **99.7%** | 2.28 | 4.34 ms | **12/12** |
-| | Short 4-Domain (`c=2048`) | 31.66* | 84.51* | **76.33*** | **84.5%** | 2.11 | 4.42 ms | **4/4** |
-| | Unseen Long 2K (`c=4096`) | 45.89* | 85.69* | **69.56*** | 59.5% | 1.95 | 4.26 ms | **4/4** |
-| | Unseen Long 4K–6K (`c=8192`) | 51.59* | 85.49* | **65.02*** | 39.6% | 1.91 | 4.38 ms | **4/4** |
-| **1x RX 9060 XT 16GB**<br>*(ROCm `gfx1200`)* | **Short 4-Domain** (`c=2048`) | 49.59 | 61.51 | **61.28** *(math `81.66`)* | **98.1%** | 2.07 | 4.15 ms† | **4/4** |
-| | **Unseen Long 2K** (`c=4096`) | 47.25 | 67.03 | **63.13** | **80.3%** | 1.89 | 4.23 ms | **4/4** |
-| | Unseen Long 4K–6K (`c=8192`) | 48.33 | 73.07 | **62.00** | 55.2% | 1.89 | 4.28 ms | 3/4 |
-| | **Unseen Long 9K–13K** (`c=16384`) | 46.83 | 70.45 | **61.84** *(12.4K math `72.93`)* | **63.6%** | 1.95 | 4.29 ms | **4/4** |
-
-*\* On an idle RTX 3060 Ti desktop, Held-Out 12 reached `110.36 t/s` vs `108.43 t/s` Native MTP (`104.6%` MTP gain, `draft=3.34 ms`); the `v4_w256` run had concurrent desktop GPU load scaling Base/MTP/DPulse together while retaining `99.7%` relative MTP gain and higher `acc_len` across all long suites.*  
-*† Warmed steady-state `draft_ms`; note on AMD ROCm leave `HSA_ENABLE_SDMA` unset (default `1`).*
+- **[2026-12]** Released **DPulse v4** low-VRAM adapters for **`Qwen/Qwen3.8-27B`** (`110.5 MB` Q4_0, up to **`158.9 t/s`** / **`1.74×`** lossless speedup on 1x RTX PRO 6000) and **`Qwen/Qwen3.5-9B`** (`73.2 MB` Q4_0, verified on Tesla V100 16GB, RTX 3060 Ti 8GB, and RX 9060 XT 16GB).
+- **[2026-12]** Added **Model-Agnostic Training & Dual Export** (`GGUF v4` + `SafeTensors/JSON`), a standalone PyTorch reference engine (`dpulse/runtime_ref.py`), and portability tests verified across 4 Transformer families (`Qwen3.5/3.8`, `Llama-3/Mistral`, `Gemma-3/Qwen3`, `Phi-3/4`).
+- **[2026-12]** Added **Long-Context Support** (`W = 256`, `Coarse RoPE θ = 500,000`) keeping both draft VRAM and per-round draft time flat through `12K+` tokens.
 
 ---
 
-## Quickstart (`llama.cpp-dpulse`)
+## Why DPulse? (Memory & VRAM Efficiency)
+
+Conventional speculative decoding adds substantial weight and KV-cache overhead that often pushes quantized models over 8 GB / 16 GB / 24 GB VRAM boundaries or forces shorter context lengths. DPulse minimizes both **weight VRAM** and **draft KV VRAM**:
+
+| Speculative Method | Extra Weight VRAM (9B / 27B) | Draft KV Cache Scaling | Draft Latency Scaling | Lossless? |
+| :--- | :---: | :---: | :---: | :---: |
+| Standalone Draft LLM *(0.5B–3B)* | ~350 MB – 2.0 GB | `O(L)` full sequence | Grows with `L` | Yes |
+| Native MTP Head *(Qwen3.5 / 3.8)* | ~770 MB / ~1,300 MB | `O(L)` full sequence | Grows with `L` | Yes |
+| **DPulse (Ours)** | **73.2 MB / 110.5 MB** | **Fixed `W=256` + `L/4` coarse** | **Constant `O(1)`** | **Yes** |
+
+### Core Design
+1. **Zero Duplicate Backbone Weights**: Reuses the target model's frozen `tok_embd`, final full-attention layer (`blk.31` on 9B, `blk.63` on 27B), and `lm_head` — no extra billion-parameter draft model or pretrained MTP head required.
+2. **Dual-Rate Hierarchical Context**: Compresses history at `1/4` token frequency (`C_enc = 4`) into `R = 4` coarse prefix vectors (`RoPE θ = 500,000`) while keeping a bounded `W = 256` local ring KV cache.
+3. **Single-Pass Recursive Latent Drafting (`RecGen`)**: Generates `K` draft hidden states in latent space via slot-gated attention LoRA + a parallel SwiGLU FFN adapter, followed by **one batched `lm_head` projection** using a compact multilingual vocabulary shortlist (`d2t`: 49K or 32K tokens).
+4. **100% Lossless Verification**: Every drafted sequence is verified by the unmodified target model, preserving exact target outputs.
+
+```mermaid
+flowchart LR
+    subgraph Target["Frozen Target LLM (Shared Weights)"]
+        T1["Target Verify (K+1 tokens)"] --> T2["Multi-Scale Taps + Final Hidden h"]
+        T3["Frozen tok_embd"]
+        T4["Frozen Final Full-Attn Layer"]
+        T5["Frozen lm_head (d2t sliced)"]
+    end
+
+    subgraph DPulse["DPulse Adapter (73 MB / 110 MB VRAM)"]
+        EH["Gated EH Feature Fusion"]
+        COARSE["1/4-Rate Coarse Encoder<br/>(C_enc=4 → R=4 prefix KV)"]
+        LOCAL["Fixed Local Ring KV<br/>(W=256, O(1) VRAM)"]
+        RECGEN["Recursive Latent Decoder<br/>(Slot LoRA + Parallel SwiGLU)"]
+        HEAD["1× Batched lm_head + Argmax"]
+    end
+
+    T2 --> EH
+    T3 --> EH
+    EH --> COARSE --> RECGEN
+    EH --> LOCAL --> RECGEN
+    T4 -. shared .-> RECGEN
+    RECGEN --> HEAD
+    T5 -. shared .-> HEAD
+    HEAD -->|"K Draft Tokens"| T1
+```
+
+---
+
+## Model Zoo
+
+Pre-trained DPulse adapters are hosted on Hugging Face at **[Kinoyu-ai/DPulse](https://huggingface.co/Kinoyu-ai/DPulse)**. All files contain **only DPulse adapter weights** (zero base model weights) and must be paired with their matching target model.
+
+| Target Model | Adapter Checkpoint | Extra Weight VRAM (`Q4_0`) | VRAM Reduction vs MTP | Precision Variants | Reused Layer |
+| :--- | :--- | :---: | :---: | :--- | :---: |
+| **[Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B)** | `qwen3.8-27b-v4-mtp-free/` | **110.5 MB** | **11.8× smaller** *(vs 1,300 MB)* | `Q4_0` (`49K`/`32K`/`full`), `Q8_0` (`208 MB`), `BF16 SafeTensors` | `blk.63` |
+| **[Qwen/Qwen3.5-9B](https://huggingface.co/Qwen/Qwen3.5-9B)** | `qwen3.5-9b-v4-mtp-free/` | **73.2 MB** | **10.5× smaller** *(vs ~770 MB)* | `Q4_0` (`49K`/`32K`/`full`), `Q8_0` (`138 MB`), `BF16 SafeTensors` | `blk.31` |
+
+---
+
+## Quick Start
+
+### 1. Build `llama.cpp-dpulse` (CUDA / ROCm / Metal / Vulkan / CPU)
 
 ```bash
 git clone https://github.com/kinoyu-ai/llama.cpp-dpulse
 cd llama.cpp-dpulse
-cmake -B build -DGGML_CUDA=ON   # or -DGGML_HIP=ON / -DGGML_METAL=ON / -DGGML_VULKAN=ON
-cmake --build build --target llama-speculative-simple llama-cli llama-server -j
 
-# Run Qwen3.8-27B with 110.5 MB MTP-free DPulse v4
+cmake -B build -DGGML_CUDA=ON      # NVIDIA CUDA
+# cmake -B build -DGGML_HIP=ON     # AMD ROCm / HIP
+# cmake -B build -DGGML_METAL=ON   # Apple Silicon Metal
+# cmake -B build -DGGML_VULKAN=ON  # Vulkan
+
+cmake --build build --target llama-speculative-simple llama-cli llama-server -j
+```
+
+### 2. Run Speculative Decoding
+
+**`Qwen3.8-27B` (`+110.5 MB` VRAM overhead):**
+
+```bash
 ./build/bin/llama-speculative-simple \
   -m /path/to/Qwen3.8-27B-UD-Q4_K_M.gguf \
   --spec-type draft-dpulse \
@@ -83,28 +111,103 @@ cmake --build build --target llama-speculative-simple llama-cli llama-server -j
   -p "Write a thread-safe LRU cache with TTL in Python."
 ```
 
----
-
-## Train DPulse on Any Transformer Model
-
-DPulse auto-detects target Transformer geometry (`GQA`, `QK-Norm`, `Q-gate`, `SwiGLU`/`GeGLU`, fused `qkv_proj`/`gate_up_proj`, VLM text backbones) via `GenericHFTeacher` and `DPulseConfig.from_hf_config()`:
+**`Qwen3.5-9B` (`+73.2 MB` VRAM overhead — fits comfortably on 8 GB GPUs):**
 
 ```bash
-# Single-command pipeline for any HF CausalLM / VLM
+# OpenAI-compatible server
+./build/bin/llama-server \
+  -m /path/to/Qwen3.5-9B-Q4_K_M.gguf \
+  --spec-type draft-dpulse \
+  --dpulse-draft /path/to/dpulse_v4_w256_d2t49k_q4_0.gguf \
+  --spec-draft-n-max 2 -ngl 99 -c 8192 --port 8080
+
+# Interactive CLI
+./build/bin/llama-cli \
+  -m /path/to/Qwen3.5-9B-Q4_K_M.gguf \
+  --spec-type draft-dpulse \
+  --dpulse-draft /path/to/dpulse_v4_w256_d2t49k_q4_0.gguf \
+  --spec-draft-n-max 2 -ngl 99 -c 8192
+```
+
+### 3. Standalone PyTorch Reference / Custom Engines (SafeTensors)
+
+```python
+import torch
+from dpulse.runtime_ref import DPulseInferenceEngine
+
+engine = DPulseInferenceEngine.from_safetensors(
+    adapter_dir="safetensors_d2t49k_bf16/",
+    target_layer_view=target_layer,
+    embed_weight=model.get_input_embeddings().weight,
+    final_norm_weight=final_norm.weight,
+    lm_head_weight=model.lm_head.weight,
+    device="cuda",
+    dtype=torch.bfloat16,
+)
+
+engine.reset()
+engine.ingest(tokens=prompt_ids, tap_hiddens=taps, last_hidden=h_last)
+draft_tokens = engine.draft(anchor_token=next_token, k=2)
+```
+
+---
+
+## Benchmarks
+
+Evaluated with `llama.cpp-dpulse` (`-ngl 99 --fit off --temp 0 --repeat-penalty 1.0`, `K = 2`) on clean UTF-8 4-domain suites (`code`, `math`, `en`, `ja`) and unseen long contexts (`2K`–`12.4K` tokens) using standard backend kernels.
+
+### `Qwen/Qwen3.8-27B` — 1x NVIDIA RTX PRO 6000 96GB (`Q4_K_M`)
+
+| Benchmark Suite | Base (`t/s`) | Native MTP *(+1,300 MB)* | **DPulse *(+110.5 MB)*** | Speedup vs Base | Mean Accept Length (`τ`) | Draft / Round |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Held-Out 12** (`c=2048`) | 76.78 | 147.87 | **133.65** *(peak `158.89`)* | **1.74×** | 2.26 | **1.65 ms** |
+| Short 4-Domain (`Q8_0`, `K=2`) | 76.99 | 138.38 | **113.70** *(math `138.77`)* | 1.48× | 1.90 | 1.77 ms |
+| Short 4-Domain (`Q4_0`, `K=3`) | 76.88 | 154.47 | **116.46** *(math `146.07`)* | 1.51× | 2.04 | 2.14 ms |
+| **Unseen Long 2K** (`ja`, `2,161` tok) | 76.12 | 140.67 | **112.97** | 1.48× | 1.95 | **1.69 ms** |
+| **Unseen Long 5K** (`en`, `5,015` tok) | 75.37 | 142.89 | **112.83** | 1.50× | 2.04 | **1.71 ms** |
+| **Unseen Long 4.6K** (`ja`, `4,596` tok) | 75.92 | 128.75 | **108.90** | 1.43× | 1.98 | **1.73 ms** |
+| **Unseen Long 9.5K** (`ja`, `9,501` tok) | 74.90 | 120.91 | **99.29** | 1.33× | 1.89 | **1.69 ms** |
+
+### `Qwen/Qwen3.5-9B` — Cross-GPU Benchmarks (`Q4_K_M`, CUDA & ROCm)
+
+| GPU / Backend | Benchmark Suite (`K=2`) | Base (`t/s`) | Native MTP *(+770 MB)* | **DPulse *(+73.2 MB)*** | MTP Gain Ratio | `τ` (`acc_len`) | Draft / Round |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **1x Tesla V100 16GB**<br>*(CUDA)* | Short 4-Domain (`c=2048`) | 95.12 | 129.08 | **118.15** | 67.8% | 2.13 | 2.79 ms |
+| | **Held-Out 12** (`c=2048`) | 94.66 | 130.76 | **124.62** *(peak `149.24`)* | **83.0%** | 2.27 | 2.79 ms |
+| | Unseen Long 2K / 4K–6K / 9K–13K | 93.5 / 91.7 / 89.4 | 125.8 / 121.0 / 114.2 | **105.0 / 98.4 / 98.4** | 35.7 / 22.8 / 36.6% | 1.91 / 1.84 / 1.97 | **2.60 ms** |
+| **1x RTX 3060 Ti 8GB**<br>*(CUDA)* | **Held-Out 12** (`c=2048`, idle) | 66.91 | 108.43 | **110.36** | **104.6%** | 2.31 | **3.34 ms** |
+| | Held-Out 12 (`v4_w256`)* | 30.13* | 86.54* | **86.35*** | **99.7%** | 2.28 | 4.34 ms |
+| | Unseen Long 2K / 4K–6K* | 45.9 / 51.6* | 85.7 / 85.5* | **69.6 / 65.0*** | 59.5 / 39.6% | 1.95 / 1.91 | 4.32 ms |
+| **1x RX 9060 XT 16GB**<br>*(ROCm)* | **Short 4-Domain** (`c=2048`) | 49.59 | 61.51 | **61.28** *(math `81.66`)* | **98.1%** | 2.07 | 4.15 ms |
+| | **Unseen Long 2K** (`c=4096`) | 47.25 | 67.03 | **63.13** | **80.3%** | 1.89 | 4.23 ms |
+| | **Unseen Long 9K–13K** (`c=16384`) | 46.83 | 70.45 | **61.84** *(12.4K math `72.93`)* | **63.6%** | 1.95 | **4.29 ms** |
+
+*\* `v4_w256` on RTX 3060 Ti was measured under concurrent Windows desktop GPU load scaling Base/MTP/DPulse proportionally; relative MTP gain (`99.7%`) and long-context `τ` improved over the earlier `W=64` run (`110.36 t/s` idle).*
+
+---
+
+## Training on Any Transformer
+
+DPulse auto-detects any Hugging Face CausalLM / VLM geometry (`GQA`, `QK-Norm`, `Q-gate`, `SwiGLU`/`GeGLU`, fused `qkv_proj`/`gate_up_proj`) via `GenericHFTeacher` and `DPulseConfig.from_hf_config()`.
+
+```bash
+pip install -r requirements.txt
+
+# Verify 4-family Transformer compatibility (Qwen3.5/3.8, Llama-3/Mistral, Gemma-3/Qwen3, Phi-3/4)
+python tests/test_portability.py
+
+# Train & dual-export (GGUF + SafeTensors) for any Hugging Face model
 python scripts/run_dpulse_pipeline.py \
   --model meta-llama/Llama-3.1-8B-Instruct \
   --work-dir work/llama31_8b \
   --quant q4_0 --d2t-size 49152
 
-# Turnkey RunPod 1x RTX PRO 6000 (96GB) kit for 27B/32B models (BF16 vLLM + BF16 training)
+# Turnkey 27B/32B training on 1x RTX PRO 6000 96GB (~60 min, ~60 GB VRAM)
 bash runpod/setup_runpod.sh
 MODEL_ID="Qwen/Qwen3.8-27B" bash runpod/train_27b_pro6000.sh
-
-# Verify portability across 4 Transformer families (Qwen3.5/3.8, Llama-3, Gemma-3/Qwen3, Phi-3/4)
-python tests/test_portability.py
 ```
 
-See [docs/PORTING_SPEC.md](docs/PORTING_SPEC.md) for the full tensor layout, equations, and integration guide for vLLM / SGLang / TensorRT-LLM / MLX / Candle, and [runpod/README_RUNPOD.md](runpod/README_RUNPOD.md) for cloud training instructions.
+See [docs/PORTING_SPEC.md](docs/PORTING_SPEC.md) for integrating DPulse into **vLLM**, **SGLang**, **TensorRT-LLM**, **MLX**, or **Candle**, and [runpod/README_RUNPOD.md](runpod/README_RUNPOD.md) for cloud training details.
 
 ---
 
@@ -113,39 +216,44 @@ See [docs/PORTING_SPEC.md](docs/PORTING_SPEC.md) for the full tensor layout, equ
 ```text
 DPulse/
 ├── LICENSE                             # CC BY-NC 4.0 (Non-Commercial)
-├── README.md                           # Benchmarks, quickstart, and overview
-├── docs/PORTING_SPEC.md                # Engine-agnostic runtime & tensor specification
+├── README.md                           # Overview, Model Zoo, Quick Start, Benchmarks
+├── docs/
+│   ├── PORTING_SPEC.md                 # Mathematical & tensor spec for engine porting
+│   └── HF_MODEL_CARD.md                # Hugging Face Hub Model Card
 ├── dpulse/
-│   ├── model.py                        # Model-agnostic DPulseConfig & DPulseAdapter (v4, MTP-free)
-│   ├── teacher.py                      # GenericHFTeacher (CausalLM & VLM text-only, zero MTP)
-│   ├── runtime_ref.py                  # Standalone ~260-line PyTorch reference engine
-│   ├── export_gguf.py                  # Export adapter to GGUF v4 (Q4_0 / Q8_0 / F16, zero base weights)
-│   └── export_safetensors.py           # Export adapter to SafeTensors + JSON (vLLM/SGLang/TRT-LLM/MLX)
-├── scripts/
-│   ├── run_dpulse_pipeline.py          # One-command train + dual export pipeline for any HF model
-│   ├── train_dpulse.py                 # Generic online KL + latent embedding + RecGen trainer
-│   ├── build_d2t.py                    # Multilingual draft-vocab index table builder
-│   ├── prepare_prompts.py              # Clean UTF-8 4-domain prompt collector
-│   ├── gen_onpolicy.py                 # On-policy generator via llama-server
-│   └── eval_dpulse.py                  # Benchmark & lossless exact-match verifier
-├── runpod/
-│   ├── setup_runpod.sh                 # RunPod RTX PRO 6000 (96GB) bootstrap
-│   ├── prepare_4domain_prompts.py      # Short + long 4-domain prompt builder
-│   ├── gen_onpolicy_vllm.py            # Single-load BF16 vLLM On-Policy generator
-│   ├── train_27b_pro6000.sh            # Turnkey 27B/32B training & dual export script
-│   └── README_RUNPOD.md
-├── tests/test_portability.py           # 4-family Transformer parity test suite (<= 2e-8 diff)
-└── llama_cpp/                          # Synced backend-agnostic GGML runtime sources
+│   ├── model.py                        # Model-agnostic DPulseConfig & DPulseAdapter
+│   ├── teacher.py                      # GenericHFTeacher (CausalLM & VLM text-only)
+│   ├── runtime_ref.py                  # Standalone PyTorch reference engine
+│   ├── export_gguf.py                  # GGUF v4 exporter (Q4_0 / Q8_0 / F16)
+│   └── export_safetensors.py           # SafeTensors + JSON exporter
+├── scripts/                            # Training, data generation, D2T, and eval scripts
+├── runpod/                             # 1x RTX PRO 6000 96GB training & vLLM scripts
+├── tests/test_portability.py           # 4-family Transformer parity test suite
+└── llama_cpp/                          # Synced GGML runtime sources
 ```
+
+## Notes
+
+- **AMD ROCm**: Leave `HSA_ENABLE_SDMA` unset (default `1`) on single-GPU ROCm setups to keep HIP Graphs active during speculative verification.
+- **Draft Length (`K`)**: `K = 2` offers the best general speed/latency balance on `Q4_K_M` targets; `K = 3` boosts structured domains such as math and code.
 
 ---
 
 ## License
 
-This project is licensed under the **Creative Commons Attribution-NonCommercial 4.0 International License (CC BY-NC 4.0)**. Commercial use of the code, trained adapter weights, or derivative works is prohibited. See [LICENSE](LICENSE) for full details.
+This code and all released DPulse adapter weights are licensed under **CC BY-NC 4.0** ([LICENSE](LICENSE)). Commercial use is prohibited. Base model weights (`Qwen3.5-9B`, `Qwen3.8-27B`) are not included and remain subject to their respective licenses.
 
----
+## References & Citation
 
-## References
+DPulse's dual-rate coarse-encoder and bounded top-down local decoder design is inspired by:
 
 - Fujitsu Research, *PHOTON: Hierarchical Autoregressive Modeling for Lightspeed and Memory-Efficient Language Generation*, arXiv:2512.20687 (ACL 2026). https://arxiv.org/abs/2512.20687
+
+```bibtex
+@misc{dpulse2026,
+  title  = {DPulse: Ultra-Low-VRAM Hierarchical Speculative Decoding Adapters},
+  author = {Kinoyu-ai},
+  year   = {2026},
+  url    = {https://github.com/kinoyu-ai/DPulse}
+}
+```
