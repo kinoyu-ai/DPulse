@@ -21,9 +21,10 @@ Inspired by hierarchical autoregressive modeling (*PHOTON*, arXiv:2512.20687), D
 
 ## News
 
-- **[2026-12]** Initial release of **DPulse** low-VRAM speculative decoding adapters for **`Qwen/Qwen3.8-27B`** (`110.5 MB` Q4_0, up to **`158.9 t/s`** / **`1.74×`** lossless speedup on 1x RTX PRO 6000) and **`Qwen/Qwen3.5-9B`** (`73.2 MB` Q4_0, verified on Tesla V100 16GB, RTX 3060 Ti 8GB, and RX 9060 XT 16GB).
+- **[2026-12]** **O(1) `ngram-mod` + DPulse Hybrid Mode (Zero Retraining)**: Updated `llama.cpp-dpulse` with lossless composite `--spec-type ngram-mod,draft-dpulse` support for **both `Qwen3.8-27B` and `Qwen3.5-9B`** (`+16 MB` CPU RAM, `O(1)` `< 0.001 ms/round` lookup, `O(1)` VRAM). On 1x Tesla V100 (`Qwen3.5-9B`), `NG6_M16 + DPulse (K=2)` reaches **`141.88 t/s`** (`139.2%` MTP gain) on Held-Out 12 and **`115.46–144.54 t/s`** (**`142.5%–166.7%` MTP gain**, `τ` up to `5.09`) across `2K–16K` unseen long contexts and copy/edit tasks.
+- **[2026-12]** **4× Scaled `Qwen/Qwen3.5-9B` Adapter**: Retrained on **`17,992` pure On-Policy sequences** (`max_len = 3072`, `val_kl: 1.546 → 1.406`) with the same **`73.2 MB`** footprint — boosting Held-Out 12 (`K=2`) to **`129.06 t/s`** (`98.6%` MTP gain on V100) and **`109.73 t/s`** (`99.9%` MTP gain on idle RTX 3060 Ti 8GB).
+- **[2026-12]** Released **DPulse** low-VRAM speculative decoding adapters for **`Qwen/Qwen3.8-27B`** (`110.5 MB` Q4_0, up to **`158.9 t/s`** / **`1.74×`** lossless speedup on 1x RTX PRO 6000) and **`Qwen/Qwen3.5-9B`** (`73.2 MB` Q4_0, verified on Tesla V100 16GB, RTX 3060 Ti 8GB, and RX 9060 XT 16GB).
 - **[2026-12]** Released **Model-Agnostic Training & Dual Export** (`GGUF` + `SafeTensors/JSON`), a standalone PyTorch reference engine (`dpulse/runtime_ref.py`), and portability tests verified across 4 Transformer families (`Qwen3.5/3.8`, `Llama-3/Mistral`, `Gemma-3/Qwen3`, `Phi-3/4`).
-- **[2026-12]** Long-context architecture (`W = 256`, `Coarse RoPE θ = 500,000`) keeps both draft VRAM and per-round draft latency flat through `12K+` tokens.
 
 ---
 
@@ -31,11 +32,12 @@ Inspired by hierarchical autoregressive modeling (*PHOTON*, arXiv:2512.20687), D
 
 Conventional speculative decoding adds substantial weight and KV-cache overhead that often pushes quantized models over 8 GB / 16 GB / 24 GB VRAM boundaries or forces shorter context lengths. DPulse minimizes both **weight VRAM** and **draft KV VRAM**:
 
-| Speculative Method | Extra Weight VRAM (9B / 27B) | Draft KV Cache Scaling | Draft Latency Scaling | Lossless? |
+| Speculative Method | Extra Weight VRAM (9B / 27B) | Total Extra VRAM @ 16K (9B) | Draft KV / Latency Scaling | Lossless? |
 | :--- | :---: | :---: | :---: | :---: |
-| Standalone Draft LLM *(0.5B–3B)* | ~350 MB – 2.0 GB | `O(L)` full sequence | Grows with `L` | Yes |
-| Native MTP Head *(Qwen3.5 / 3.8)* | ~770 MB / ~1,300 MB | `O(L)` full sequence | Grows with `L` | Yes |
-| **DPulse (Ours)** | **73.2 MB / 110.5 MB** | **Fixed `W=256` + `L/4` coarse** | **Constant `O(1)`** | **Yes** |
+| Standalone Draft LLM *(0.5B–3B)* | ~350 MB – 2.0 GB | ~1.0 – 1.8 GB | `O(L)` KV / grows with `L` | Yes |
+| Native MTP Head *(Qwen3.5 / 3.8)* | ~160 MB (Q4) – 770 MB / 1,300 MB | ~640 MiB *(~1.4 GiB @ 200K)* | `O(L)` KV / grows with `L` | Yes |
+| **DPulse (`K=2`, Ours)** | **73.2 MB / 110.5 MB** | **~134 MiB** *(flat @ 200K)* | **Fixed `O(1)`** | **Yes** |
+| **O(1) `ngram-mod` + DPulse (`K=2`)** | **73.2 MB / 110.5 MB** *(+16 MB CPU)* | **~152 MiB** *(flat @ 200K)* | **Fixed `O(1)`** | **Yes** |
 
 ### Core Design
 1. **Zero Duplicate Backbone Weights**: Shares the target model's frozen `tok_embd`, final full-attention layer (`blk.31` on 9B, `blk.63` on 27B), and `lm_head` — no separate billion-parameter draft model or extra prediction head weights needed.
@@ -78,29 +80,34 @@ cmake --build build --target llama-speculative-simple llama-cli llama-server -j
 
 ### 2. Run Speculative Decoding
 
-**`Qwen3.8-27B` (`+110.5 MB` VRAM overhead):**
+**Recommended Hybrid Mode — `O(1) ngram-mod` + DPulse (Zero Retraining, Works on Both 27B & 9B):**
+Combines a fixed `16 MB` CPU hash table (`0 MB` extra model VRAM, `< 0.001 ms/round` O(1) lookup) with DPulse for best-in-class long-context & structured-generation speedups:
 
 ```bash
+# Qwen3.8-27B (+110.5 MB adapter VRAM, works out-of-the-box with zero retraining)
 ./build/bin/llama-speculative-simple \
   -m /path/to/Qwen3.8-27B-UD-Q4_K_M.gguf \
-  --spec-type draft-dpulse \
+  --spec-type ngram-mod,draft-dpulse \
   --dpulse-draft /path/to/dpulse-qwen3.8-27b-d2t49k-q4_0.gguf \
   --spec-draft-n-max 2 --spec-draft-n-min 1 \
-  -ngl 99 --fit off -c 4096 -n 256 --temp 0 --repeat-penalty 1.0 \
-  -p "Write a thread-safe LRU cache with TTL in Python."
-```
+  --spec-ngram-mod-n-match 6 --spec-ngram-mod-n-min 3 --spec-ngram-mod-n-max 16 \
+  -ngl 99 --fit off -c 16384 -n 256 --temp 0 --repeat-penalty 1.0 \
+  -p "Refactor the specification above..."
 
-**`Qwen3.5-9B` (`+73.2 MB` VRAM overhead — fits comfortably on 8 GB GPUs):**
-
-```bash
-# OpenAI-compatible server
+# Qwen3.5-9B OpenAI-compatible server (+73.2 MB adapter VRAM — fits comfortably on 8 GB GPUs)
 ./build/bin/llama-server \
   -m /path/to/Qwen3.5-9B-Q4_K_M.gguf \
-  --spec-type draft-dpulse \
+  --spec-type ngram-mod,draft-dpulse \
   --dpulse-draft /path/to/dpulse-qwen3.5-9b-d2t49k-q4_0.gguf \
-  --spec-draft-n-max 2 -ngl 99 -c 8192 --port 8080
+  --spec-draft-n-max 2 \
+  --spec-ngram-mod-n-match 6 --spec-ngram-mod-n-min 3 --spec-ngram-mod-n-max 16 \
+  -ngl 99 -c 16384 --port 8080
+```
 
-# Interactive CLI
+**Standalone DPulse Mode (no `ngram-mod`):**
+
+```bash
+# Interactive CLI (Qwen3.5-9B)
 ./build/bin/llama-cli \
   -m /path/to/Qwen3.5-9B-Q4_K_M.gguf \
   --spec-type draft-dpulse \
@@ -137,6 +144,8 @@ Evaluated with `llama.cpp-dpulse` (`-ngl 99 --fit off --temp 0 --repeat-penalty 
 
 ### `Qwen/Qwen3.8-27B` — 1x NVIDIA RTX PRO 6000 96GB (`Q4_K_M`)
 
+*All `Qwen3.8-27B` results below are standalone `draft-dpulse`; the runtime-only `--spec-type ngram-mod,draft-dpulse` hybrid mode works out-of-the-box on `Qwen3.8-27B` with zero retraining via `llama.cpp-dpulse`.*
+
 | Benchmark Suite | Base (`t/s`) | Native MTP *(+1,300 MB)* | **DPulse *(+110.5 MB)*** | Speedup vs Base | Mean Accept Length (`τ`) | Draft / Round |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | **Held-Out 12** (`c=2048`) | 76.78 | 147.87 | **133.65** *(peak `158.89`)* | **1.74×** | 2.26 | **1.65 ms** |
@@ -147,21 +156,30 @@ Evaluated with `llama.cpp-dpulse` (`-ngl 99 --fit off --temp 0 --repeat-penalty 
 | **Unseen Long 4.6K** (`ja`, `4,596` tok) | 75.92 | 128.75 | **108.90** | 1.43× | 1.98 | **1.73 ms** |
 | **Unseen Long 9.5K** (`ja`, `9,501` tok) | 74.90 | 120.91 | **99.29** | 1.33× | 1.89 | **1.69 ms** |
 
-### `Qwen/Qwen3.5-9B` — Cross-GPU Benchmarks (`Q4_K_M`, CUDA & ROCm)
+### `Qwen/Qwen3.5-9B` — `O(1) ngram-mod` + DPulse Hybrid Benchmarks (`Q4_K_M`, 1x Tesla V100 16GB)
 
-| GPU / Backend | Benchmark Suite (`K=2`) | Base (`t/s`) | Native MTP *(+770 MB)* | **DPulse *(+73.2 MB)*** | MTP Gain Ratio | `τ` (`acc_len`) | Draft / Round |
+Evaluated on the 4× scaled `dpulse-qwen3.5-9b-d2t49k-q4_0.gguf` (`73.2 MB`, `17,992` On-Policy sequences). `NG6_M16 + DP_K2` uses `--spec-type ngram-mod,draft-dpulse --spec-draft-n-max 2 --spec-ngram-mod-n-match 6 --spec-ngram-mod-n-min 3 --spec-ngram-mod-n-max 16` (`+16 MB` CPU RAM, `~152 MiB` total extra GPU VRAM at 16K vs `~640 MiB` for Native MTP, strictly `O(1)` lookup & VRAM):
+
+| Benchmark Suite | Base (`t/s`) | Native MTP (`K=2`) | DPulse (`K=2`) | DPulse (`K=3`) | **O(1) `NG6_M16` + DPulse (`K=2`)** | Hybrid vs Base / MTP Gain | Hybrid `τ` (`ng%`) |
+| :--- | ---: | ---: | ---: | ---: | ---: | :---: | :---: |
+| Short 4-Domain (`c=2048`) | 94.63 | 126.69 | **117.92** | 108.51 | 114.03 | 1.20× / 60.5% | 2.19 (2.6%) |
+| **Held-Out 12** (`c=2048`) | 93.43 | 128.25 | 125.19 | 126.76 | **141.88** | **1.52× / 139.2%** | **3.27** (6.5%) |
+| **Unseen Long 2K** (`c=4096`) | 92.23 | 123.61 | 106.53 | 94.90 | **144.54** | **1.57× / 166.7%** | **4.18** (8.5%) |
+| **Unseen Long 4K–6K** (`c=8192`) | 90.20 | 117.88 | 99.17 | 90.51 | **130.43** | **1.45× / 145.3%** | **4.17** (6.5%) |
+| **Unseen Long 9K–13K** (`c=16384`) | 84.71 | 106.29 | 94.17 | 84.80 | **115.46** | **1.36× / 142.5%** | **4.45** (9.0%) |
+| **Long-Context Copy/Edit** (`c=16384`) | 84.82 | 114.13 | 93.93 | 84.52 | **127.06** | **1.50× / 144.1%** | **5.09** (14.0%) |
+
+### `Qwen/Qwen3.5-9B` — Standalone DPulse Cross-GPU Benchmarks (`Q4_K_M`, CUDA & ROCm)
+
+| GPU / Backend | Benchmark Suite (`K=2`) | Base (`t/s`) | Native MTP | **DPulse *(+73.2 MB)*** | MTP Gain Ratio | `τ` (`acc_len`) | Draft / Round |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **1x Tesla V100 16GB**<br>*(CUDA)* | Short 4-Domain (`c=2048`) | 95.12 | 129.08 | **118.15** | 67.8% | 2.13 | 2.79 ms |
-| | **Held-Out 12** (`c=2048`) | 94.66 | 130.76 | **124.62** *(peak `149.24`)* | **83.0%** | 2.27 | 2.79 ms |
-| | Unseen Long 2K / 4K–6K / 9K–13K | 93.5 / 91.7 / 89.4 | 125.8 / 121.0 / 114.2 | **105.0 / 98.4 / 98.4** | 35.7 / 22.8 / 36.6% | 1.91 / 1.84 / 1.97 | **2.60 ms** |
-| **1x RTX 3060 Ti 8GB**<br>*(CUDA)* | **Held-Out 12** (`c=2048`)* | 30.13* | 86.54* | **86.35*** *(4/12 beat MTP)* | **99.7%** | 2.28 | 4.34 ms |
-| | Short 4-Domain (`c=2048`)* | 31.66* | 84.51* | **76.33*** | **84.5%** | 2.11 | 4.42 ms |
-| | Unseen Long 2K / 4K–6K* | 45.9 / 51.6* | 85.7 / 85.5* | **69.6 / 65.0*** | 59.5 / 39.6% | 1.95 / 1.91 | 4.32 ms |
-| **1x RX 9060 XT 16GB**<br>*(ROCm)* | **Short 4-Domain** (`c=2048`) | 49.59 | 61.51 | **61.28** *(math `81.66`)* | **98.1%** | 2.07 | 4.15 ms |
-| | **Unseen Long 2K** (`c=4096`) | 47.25 | 67.03 | **63.13** | **80.3%** | 1.89 | 4.23 ms |
-| | **Unseen Long 9K–13K** (`c=16384`) | 46.83 | 70.45 | **61.84** *(12.4K math `72.93`)* | **63.6%** | 1.95 | **4.29 ms** |
-
-*\* RTX 3060 Ti benchmarks above were recorded under concurrent Windows desktop GPU load, scaling Base/MTP/DPulse proportionally; on an idle RTX 3060 Ti 8GB desktop, DPulse reaches `110.36 t/s` vs `108.43 t/s` Native MTP (`104.6%` gain ratio, `3.34 ms/round`).*
+| **1x Tesla V100 16GB**<br>*(CUDA)* | **Held-Out 12** (`c=2048`) | 94.45 | 129.13 | **129.06** *(`K=3`: `129.58`)* | **99.8%** *(101.3%)* | 2.39 | 2.75 ms |
+| | Unseen Long 2K / 4K–6K / 9K–13K | 93.1 / 90.2 / 84.7 | 124.9 / 117.9 / 106.3 | **106.8 / 100.7 / 99.7** | 43.1 / 37.9 / 69.5% | 1.98 / 1.92 / 2.02 | **2.68 ms** |
+| **1x RTX 3060 Ti 8GB**<br>*(CUDA, idle desktop)* | **Held-Out 12** (`c=2048`) | 63.30 | 109.78 | **109.73** | **99.9%** | 2.41 | 3.34 ms |
+| | Short 4-Domain / Unseen Long 2K | 64.9 / 62.5 | 106.6 / 104.2 | **103.1 / 92.0** | **91.5 / 70.7%** | 2.16 / 2.02 | 3.38 ms |
+| **1x RX 9060 XT 16GB**<br>*(ROCm)* | **Short 4-Domain** (`c=2048`) | 49.59 | 61.51 | **62.81** | **110.9%** | 2.16 | 4.15 ms |
+| | **Unseen Long 2K** (`c=4096`) | 47.25 | 67.03 | **66.00** | **94.8%** | 2.00 | 4.20 ms |
+| | **Unseen Long 9K–13K** (`c=16384`) | 46.83 | 70.45 | **63.74** | **71.6%** | 2.03 | **4.25 ms** |
 
 ---
 
@@ -214,7 +232,8 @@ DPulse/
 ## Notes
 
 - **AMD ROCm**: Leave `HSA_ENABLE_SDMA` unset (default `1`) on single-GPU ROCm setups to keep HIP Graphs active during speculative verification.
-- **Draft Length (`K`)**: `K = 2` offers the best general speed/latency balance on `Q4_K_M` targets; `K = 3` boosts structured domains such as math and code.
+- **Draft Length (`K`)**: `K = 2` is the fastest default across `Q4_K_M` targets (both standalone and paired with `ngram-mod`); `K = 3, 4` increase acceptance length slightly (`τ`) but add draft and verify latency on most suites.
+- **O(1) Hybrid Mode (`ngram-mod,draft-dpulse`)**: Recommended for long contexts, RAG, coding, editing, and structured generation on **both `Qwen3.8-27B` and `Qwen3.5-9B`** (zero retraining required). Use `--spec-ngram-mod-n-match 6 --spec-ngram-mod-n-min 3 --spec-ngram-mod-n-max 16`.
 
 ---
 
