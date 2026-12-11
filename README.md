@@ -21,9 +21,9 @@ Inspired by hierarchical autoregressive modeling (*PHOTON*, arXiv:2512.20687), D
 
 ## News
 
+- **[2026-12]** **4× Scaled `Qwen/Qwen3.8-27B` Adapter (`~29.2K` On-Policy Seqs)**: Continued training with our optimized batched-teacher pipeline (`val_kl: 1.616 → 1.330`, slot accuracies `[80.1, 67.3, 57.0, 49.6]%`) at the same **`110.5 MB`** footprint — lifting 2x Tesla V100 multi-GPU performance across every suite (`Held-Out 12`: `DP_K2` **`56.71 t/s`** / `84.6%` MTP gain, `NG6_M16+DP_K2` **`58.32 t/s`** / **`91.7%` MTP gain**; `16K` Unseen Long: **`50.42 t/s`** / **`1.45×`** / `73.6%` MTP gain, **28/28 exact match**).
 - **[2026-12]** **O(1) `ngram-mod` + DPulse Hybrid Mode (Zero Retraining)**: Updated `llama.cpp-dpulse` with lossless composite `--spec-type ngram-mod,draft-dpulse` support for **both `Qwen3.8-27B` and `Qwen3.5-9B`** (`+16 MB` CPU RAM, `O(1)` `< 0.001 ms/round` lookup, `O(1)` VRAM). On 1x Tesla V100 (`Qwen3.5-9B`), `NG6_M16 + DPulse (K=2)` reaches **`141.88 t/s`** (`139.2%` MTP gain) on Held-Out 12 and **`115.46–144.54 t/s`** (**`142.5%–166.7%` MTP gain**, `τ` up to `5.09`) across `2K–16K` unseen long contexts and copy/edit tasks.
 - **[2026-12]** **4× Scaled `Qwen/Qwen3.5-9B` Adapter**: Retrained on **`17,992` pure On-Policy sequences** (`max_len = 3072`, `val_kl: 1.546 → 1.406`) with the same **`73.2 MB`** footprint — boosting Held-Out 12 (`K=2`) to **`129.06 t/s`** (`98.6%` MTP gain on V100) and **`109.73 t/s`** (`99.9%` MTP gain on idle RTX 3060 Ti 8GB).
-- **[2026-12]** Released **DPulse** low-VRAM speculative decoding adapters for **`Qwen/Qwen3.8-27B`** (`110.5 MB` Q4_0, up to **`158.9 t/s`** / **`1.74×`** lossless speedup on 1x RTX PRO 6000) and **`Qwen/Qwen3.5-9B`** (`73.2 MB` Q4_0, verified on Tesla V100 16GB, RTX 3060 Ti 8GB, and RX 9060 XT 16GB).
 - **[2026-12]** Released **Model-Agnostic Training & Dual Export** (`GGUF` + `SafeTensors/JSON`), a standalone PyTorch reference engine (`dpulse/runtime_ref.py`), and portability tests verified across 4 Transformer families (`Qwen3.5/3.8`, `Llama-3/Mistral`, `Gemma-3/Qwen3`, `Phi-3/4`).
 
 ---
@@ -142,9 +142,19 @@ draft_tokens = engine.draft(anchor_token=next_token, k=2)
 
 Evaluated with `llama.cpp-dpulse` (`-ngl 99 --fit off --temp 0 --repeat-penalty 1.0`, `K = 2`) on clean UTF-8 4-domain suites (`code`, `math`, `en`, `ja`) and unseen long contexts (`2K`–`12.4K` tokens) using standard backend kernels.
 
-### `Qwen/Qwen3.8-27B` — 1x NVIDIA RTX PRO 6000 96GB (`Q4_K_M`)
+### `Qwen/Qwen3.8-27B` — 2x Tesla V100 16GB (`Q4_K_M`, 4× Scaled `~29.2K` Seqs, `-sm layer`)
 
-*All `Qwen3.8-27B` results below are standalone `draft-dpulse`; the runtime-only `--spec-type ngram-mod,draft-dpulse` hybrid mode works out-of-the-box on `Qwen3.8-27B` with zero retraining via `llama.cpp-dpulse`.*
+Evaluated on the upgraded 4×-scaled `dpulse-qwen3.8-27b-d2t49k-q4_0.gguf` (`110.5 MB`, `val_kl = 1.3300`, 28/28 exact match across `DP_K2` and `DP_K3`):
+
+| Benchmark Suite | Base (`t/s`) | Native MTP (`K=2`) | **DPulse (`K=2`)** | O(1) `NG6_M16` + DPulse (`K=2`) | Best Speedup / MTP Gain | `τ` (`DP_K2` / `Hybrid`) | Draft / Round |
+| :--- | ---: | ---: | ---: | ---: | :---: | :---: | ---: |
+| Short 4-Domain (`c=2048`) | 37.86 | 61.34 | **52.93** | 50.95 | **1.40×** / 64.2% | 2.06 / 2.08 | 3.22 ms |
+| **Held-Out 12** (`c=2048`) | 37.67 | 60.19 | 56.71 *(84.6%)* | **58.32** | **1.55× / 91.7%** | 2.23 / **2.64** | **3.15 ms** |
+| **Unseen Long 2K** (`c=4096`, chat) | 36.96 | 63.10 | **54.80** | 51.20 | **1.48×** / 68.2% | 2.18 / 2.30 | 3.16 ms |
+| **Unseen Long 9K–13K** (`c=16384`, chat) | 34.67 | 56.08 | **50.42** | 46.64 | **1.45× / 73.6%** | 2.18 / 2.27 | **3.23 ms** |
+| Copy/Edit (`c=16384`, direct) | 35.24 | 58.18 | **48.11** | 44.31 | **1.37×** / 56.1% | 2.04 / 2.24 | **3.05 ms** |
+
+### `Qwen/Qwen3.8-27B` — 1x NVIDIA RTX PRO 6000 96GB (`Q4_K_M`, Initial `7.4K` Checkpoint)
 
 | Benchmark Suite | Base (`t/s`) | Native MTP *(+1,300 MB)* | **DPulse *(+110.5 MB)*** | Speedup vs Base | Mean Accept Length (`τ`) | Draft / Round |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |

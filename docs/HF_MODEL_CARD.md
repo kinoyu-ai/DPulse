@@ -116,9 +116,17 @@ Build **[kinoyu-ai/llama.cpp-dpulse](https://github.com/kinoyu-ai/llama.cpp-dpul
 
 ## Benchmarks (`K = 2`, Greedy Lossless Verification)
 
-### `Qwen/Qwen3.8-27B` (`Q4_K_M`, 1x NVIDIA RTX PRO 6000 96GB)
+### `Qwen/Qwen3.8-27B` (`Q4_K_M`, 2x Tesla V100 16GB — 4× Scaled `~29.2K` Seqs, `-sm layer`)
 
-*Standalone `draft-dpulse` results below; `--spec-type ngram-mod,draft-dpulse` works out-of-the-box on `Qwen3.8-27B` with zero retraining via `llama.cpp-dpulse`.*
+| Benchmark Suite | Base (`t/s`) | Native MTP (`K=2`) | **DPulse (`K=2`)** | O(1) `NG6_M16` + DPulse (`K=2`) | Best Speedup / MTP Gain | `τ` (`DP_K2` / `Hybrid`) | Draft / Round |
+| :--- | ---: | ---: | ---: | ---: | :---: | :---: | ---: |
+| Short 4-Domain (`c=2048`) | 37.86 | 61.34 | **52.93** | 50.95 | **1.40×** / 64.2% | 2.06 / 2.08 | 3.22 ms |
+| **Held-Out 12** (`c=2048`) | 37.67 | 60.19 | 56.71 *(84.6%)* | **58.32** | **1.55× / 91.7%** | 2.23 / **2.64** | **3.15 ms** |
+| **Unseen Long 2K** (`c=4096`, chat) | 36.96 | 63.10 | **54.80** | 51.20 | **1.48×** / 68.2% | 2.18 / 2.30 | 3.16 ms |
+| **Unseen Long 9K–13K** (`c=16384`, chat) | 34.67 | 56.08 | **50.42** | 46.64 | **1.45× / 73.6%** | 2.18 / 2.27 | **3.23 ms** |
+| Copy/Edit (`c=16384`, direct) | 35.24 | 58.18 | **48.11** | 44.31 | **1.37×** / 56.1% | 2.04 / 2.24 | **3.05 ms** |
+
+### `Qwen/Qwen3.8-27B` (`Q4_K_M`, 1x NVIDIA RTX PRO 6000 96GB — Initial `7.4K` Checkpoint)
 
 | Benchmark Suite | Base (`t/s`) | Native MTP *(+1,300 MB)* | **DPulse *(+110.5 MB)*** | Speedup | Mean Accept (`τ`) | Draft / Round |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -156,7 +164,7 @@ Build **[kinoyu-ai/llama.cpp-dpulse](https://github.com/kinoyu-ai/llama.cpp-dpul
 ## Training Summary
 
 - **On-Policy Data**: Clean UTF-8 4-domain (`code`, `math`, `en`, `ja`) short + long (`1.5K–3K`) completions generated directly by the target model (50% chat template + 50% raw completion).
-  - `Qwen3.8-27B`: `7,425` On-Policy sequences, 2 epochs BF16 on 1x RTX PRO 6000 96GB (`~60 min`, `val_kl = 1.7753`).
+  - `Qwen3.8-27B`: **`~29,181` cumulative pure On-Policy sequences** (`7,425` initial 2-epoch BF16 on 1x RTX PRO 6000 + `21,756` new balanced thinking/direct/raw sequences, `n_anchors = 96`, batched BF16 on 1x A100-SXM4-80GB, **`val_kl = 1.3300`**, slot accs `[80.1, 67.3, 57.0, 49.6]%`).
   - `Qwen3.5-9B`: **`17,992` pure On-Policy sequences** (`max_len = 3072`, `n_anchors = 64`), 2 epochs FP16 on 2x Tesla V100 (`val_kl = 1.4060`).
 - **Objective**: Full-vocabulary anchor KL distillation + latent embedding alignment + recursive top-down slot supervision (`K = 4`), with target weights strictly frozen.
 
