@@ -49,83 +49,14 @@ if [[ ! -f "${WORK_DIR}/data/prompts_short_train.jsonl" ]]; then
 fi
 
 # ------------------------------------------------------------------
-# Stage 2: Fast Pure On-Policy Generation via vLLM (BF16 on 96GB)
+# Stage 2: Fast Single-Load Pure On-Policy Generation via vLLM (BF16 on 96GB)
 # ------------------------------------------------------------------
-gen_onpolicy() {
-    local in_file="$1"
-    local out_file="$2"
-    local max_tok="$3"
-    local max_model_len="$4"
-    if [[ -f "${out_file}" ]]; then
-        echo "[Skip] ${out_file} already exists ($(wc -l < "${out_file}") lines)."
-        return
-    fi
-    python3 -u - "${MODEL_ID}" "${in_file}" "${out_file}" "${max_tok}" "${max_model_len}" <<'PY'
-import json, sys
-model_id, in_path, out_path, max_tok, max_len = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
-items = [json.loads(l) for l in open(in_path, encoding="utf-8") if l.strip()]
-prompts = []
-for idx, it in enumerate(items):
-    raw = it["prompt"]
-    # Mix 50% chat template + 50% raw completion for strong generalization across both modes
-    if idx % 2 == 1:
-        prompts.append(f"<|im_start|>user\n{raw}<|im_end|>\n<|im_start|>assistant\n")
-    else:
-        prompts.append(raw)
-
-try:
-    from vllm import LLM, SamplingParams
-    print(f"[vLLM] Generating {len(prompts)} pure On-Policy completions (max_tokens={max_tok}, max_model_len={max_len})...", flush=True)
-    llm = LLM(
-        model=model_id,
-        dtype="bfloat16",
-        max_model_len=max_len,
-        gpu_memory_utilization=0.90,
-        trust_remote_code=True,
-        limit_mm_per_prompt={"image": 0, "video": 0},
-    )
-    sp = SamplingParams(temperature=0.0, max_tokens=max_tok, repetition_penalty=1.0)
-    outs = llm.generate(prompts, sp)
-    with open(out_path, "w", encoding="utf-8") as f:
-        for it, p, o in zip(items, prompts, outs):
-            comp = o.outputs[0].text
-            if comp and "\ufffd" not in comp and len(comp) >= 24:
-                f.write(json.dumps({"domain": it["domain"], "prompt": p, "completion": comp}, ensure_ascii=False) + "\n")
-except Exception as e:
-    print(f"[Fallback] vLLM failed ({e}); falling back to HF transformers.generate...", flush=True)
-    import torch
-    from transformers import AutoTokenizer, AutoModelForCausalLM
-    tok = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
-    if tok.pad_token_id is None:
-        tok.pad_token_id = tok.eos_token_id
-    tok.padding_side = "left"
-    try:
-        mdl = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16, device_map={"": 0}, trust_remote_code=True).eval()
-    except Exception:
-        from transformers import AutoModelForImageTextToText
-        mdl = AutoModelForImageTextToText.from_pretrained(model_id, dtype=torch.bfloat16, device_map={"": 0}, trust_remote_code=True).eval()
-    bs = 8 if max_len <= 1024 else 2
-    with open(out_path, "w", encoding="utf-8") as f:
-        for i in range(0, len(items), bs):
-            b_it, b_pr = items[i:i+bs], prompts[i:i+bs]
-            enc = tok(b_pr, return_tensors="pt", padding=True, truncation=True, max_length=max_len - max_tok).to("cuda:0")
-            with torch.no_grad():
-                gen = mdl.generate(**enc, max_new_tokens=max_tok, do_sample=False, pad_token_id=tok.pad_token_id)
-            in_l = enc["input_ids"].shape[1]
-            for it, p, g in zip(b_it, b_pr, gen):
-                comp = tok.decode(g[in_l:], skip_special_tokens=True)
-                if comp and "\ufffd" not in comp and len(comp) >= 24:
-                    f.write(json.dumps({"domain": it["domain"], "prompt": p, "completion": comp}, ensure_ascii=False) + "\n")
-            if (i // bs) % 20 == 0:
-                print(f"[HF Gen] {min(i+bs, len(items))}/{len(items)}", flush=True)
-PY
-}
-
-echo "=== [Stage 2/5] Generating Pure On-Policy Short + Long Corpora ==="
-gen_onpolicy "${WORK_DIR}/data/prompts_short_val.jsonl"   "${WORK_DIR}/data/val_short_onpolicy.jsonl"   320 2048
-gen_onpolicy "${WORK_DIR}/data/prompts_long_val.jsonl"    "${WORK_DIR}/data/val_long_onpolicy.jsonl"    280 4096
-gen_onpolicy "${WORK_DIR}/data/prompts_short_train.jsonl" "${WORK_DIR}/data/train_short_onpolicy.jsonl" 320 2048
-gen_onpolicy "${WORK_DIR}/data/prompts_long_train.jsonl"  "${WORK_DIR}/data/train_long_onpolicy.jsonl"  280 4096
+echo "=== [Stage 2/5] Generating Pure On-Policy Short + Long Corpora (vLLM single-load) ==="
+python3 -u "${SCRIPT_DIR}/runpod/gen_onpolicy_vllm.py" \
+    --model "${MODEL_ID}" \
+    --work-dir "${WORK_DIR}" \
+    --max-model-len 4096 \
+    --gpu-mem-util 0.90
 
 cat "${WORK_DIR}/data/train_short_onpolicy.jsonl" "${WORK_DIR}/data/train_long_onpolicy.jsonl" > "${WORK_DIR}/data/train_all_onpolicy.jsonl"
 cat "${WORK_DIR}/data/val_short_onpolicy.jsonl"   "${WORK_DIR}/data/val_long_onpolicy.jsonl"   > "${WORK_DIR}/data/val_all_onpolicy.jsonl"
