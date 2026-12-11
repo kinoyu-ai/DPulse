@@ -21,12 +21,18 @@ export HF_HOME="${HF_HOME:-/workspace/hf_cache}"
 export HF_HUB_ENABLE_HF_TRANSFER=1
 
 MODEL_ID="${MODEL_ID:?Set MODEL_ID to your Qwen3.8-27B Hugging Face repo ID or local path}"
-RUN_NAME="${RUN_NAME:-dpulse_qwen38_27b_v4}"
+RUN_NAME="${RUN_NAME:-dpulse_qwen38_27b}"
 SHORT_PER_DOM="${SHORT_PER_DOM:-1500}"    # 1500 x 4 = 6,000 short On-Policy seqs
 LONG_PER_DOM="${LONG_PER_DOM:-400}"       #  400 x 4 = 1,600 long (1.5K-2.4K) On-Policy seqs
 EPOCHS="${EPOCHS:-2}"
+GRAD_ACCUM="${GRAD_ACCUM:-8}"
 LR="${LR:-2.0e-4}"
 MIN_LR="${MIN_LR:-1.5e-5}"
+MAX_LEN="${MAX_LEN:-3072}"
+N_ANCHORS="${N_ANCHORS:-64}"
+TEACHER_BATCH_TOKENS="${TEACHER_BATCH_TOKENS:-6144}"
+TEACHER_MAX_BATCH="${TEACHER_MAX_BATCH:-4}"
+INIT_CKPT="${INIT_CKPT:-}"
 
 mkdir -p "${WORK_DIR}/data" "${WORK_DIR}/checkpoints" "${WORK_DIR}/exports" "${WORK_DIR}/logs"
 
@@ -79,9 +85,13 @@ python3 -u "${SCRIPT_DIR}/scripts/build_d2t.py" \
     --out "${WORK_DIR}/data/d2t_32768.npy"
 
 # ------------------------------------------------------------------
-# Stage 4: Train MTP-Free DPulse v4 Adapter (Short + Long Curriculum)
+# Stage 4: Train DPulse Adapter (Batched Teacher + Vectorized + Fused KL)
 # ------------------------------------------------------------------
-echo "=== [Stage 4/5] Training MTP-Free DPulse v4 on 1x RTX PRO 6000 96GB (BF16) ==="
+echo "=== [Stage 4/5] Training DPulse on 1x RTX PRO 6000 96GB (BF16, batched teacher) ==="
+INIT_ARGS=()
+if [[ -n "${INIT_CKPT}" ]]; then
+    INIT_ARGS=(--init-ckpt "${INIT_CKPT}")
+fi
 python3 -u "${SCRIPT_DIR}/scripts/train_dpulse.py" \
     --model "${MODEL_ID}" \
     --train-data "${WORK_DIR}/data/train_all_onpolicy.jsonl" \
@@ -89,10 +99,12 @@ python3 -u "${SCRIPT_DIR}/scripts/train_dpulse.py" \
     --out-dir "${WORK_DIR}/checkpoints" \
     --run-name "${RUN_NAME}" \
     --single-gpu --dtype bf16 \
-    --max-len 2560 \
-    --n-anchors 48 \
+    --max-len "${MAX_LEN}" \
+    --n-anchors "${N_ANCHORS}" \
+    --teacher-batch-tokens "${TEACHER_BATCH_TOKENS}" \
+    --teacher-max-batch "${TEACHER_MAX_BATCH}" \
     --epochs "${EPOCHS}" \
-    --grad-accum 8 \
+    --grad-accum "${GRAD_ACCUM}" \
     --lr "${LR}" \
     --min-lr "${MIN_LR}" \
     --weight-decay 0.02 \
@@ -100,7 +112,8 @@ python3 -u "${SCRIPT_DIR}/scripts/train_dpulse.py" \
     --local-win 256 \
     --coarse-rope-theta 500000.0 \
     --coarse-lr-mult 2.0 \
-    --eval-every 100 \
+    --eval-every 200 \
+    "${INIT_ARGS[@]}" \
     2>&1 | tee "${WORK_DIR}/logs/${RUN_NAME}.log"
 
 BEST_CKPT="${WORK_DIR}/checkpoints/${RUN_NAME}_best_k2.pt"

@@ -162,6 +162,10 @@ class DPulseConfig:
         return cls(**kwargs)
 
 
+_HAS_F_RMS_NORM = hasattr(F, "rms_norm")
+_ROPE_INV_FREQ_CACHE: Dict[Tuple[int, float, str, int], torch.Tensor] = {}
+
+
 class RMSNorm(nn.Module):
     def __init__(self, dim: int, eps: float = 1e-6):
         super().__init__()
@@ -170,6 +174,8 @@ class RMSNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig = x.dtype
+        if _HAS_F_RMS_NORM:
+            return F.rms_norm(x.float(), (x.shape[-1],), self.weight.float(), self.eps).to(orig)
         xf = x.float()
         out = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
         return (out * self.weight.float()).to(orig)
@@ -180,10 +186,19 @@ def rotate_half(x: torch.Tensor) -> torch.Tensor:
     return torch.cat((-x[..., hd // 2 :], x[..., : hd // 2]), dim=-1)
 
 
+def _get_inv_freq(n_rot: int, theta: float, device: torch.device) -> torch.Tensor:
+    key = (n_rot, float(theta), device.type, device.index if device.index is not None else -1)
+    inv_freq = _ROPE_INV_FREQ_CACHE.get(key)
+    if inv_freq is None:
+        inv_freq = 1.0 / (theta ** (torch.arange(0, n_rot, 2, device=device, dtype=torch.float32) / n_rot))
+        _ROPE_INV_FREQ_CACHE[key] = inv_freq
+    return inv_freq
+
+
 def apply_partial_rope_neox(x: torch.Tensor, pos: torch.Tensor, n_rot: int, theta: float) -> torch.Tensor:
     x_rot = x[..., :n_rot]
     x_pass = x[..., n_rot:]
-    inv_freq = 1.0 / (theta ** (torch.arange(0, n_rot, 2, device=x.device, dtype=torch.float32) / n_rot))
+    inv_freq = _get_inv_freq(n_rot, theta, x.device)
     p = pos.to(device=x.device, dtype=torch.float32)
     if p.ndim == 1:
         freqs = torch.outer(p, inv_freq)
@@ -231,10 +246,12 @@ class CoarseBlock(nn.Module):
         if self.n_rep > 1:
             k = k[:, :, None, :, :].expand(B, self.nkv, self.n_rep, L, self.hd).reshape(B, self.nh, L, self.hd)
             v = v[:, :, None, :, :].expand(B, self.nkv, self.n_rep, L, self.hd).reshape(B, self.nh, L, self.hd)
-        scores = torch.matmul(q.float(), k.float().transpose(-2, -1)) * (1.0 / math.sqrt(self.hd))
-        if mask is not None:
-            scores = scores + mask.float()
-        attn = torch.matmul(F.softmax(scores, dim=-1).to(v.dtype), v)
+        if mask is None:
+            attn = F.scaled_dot_product_attention(q, k, v, is_causal=False)
+        elif isinstance(mask, bool):
+            attn = F.scaled_dot_product_attention(q, k, v, is_causal=mask)
+        else:
+            attn = F.scaled_dot_product_attention(q, k, v, attn_mask=mask.to(q.dtype), is_causal=False)
         attn = attn.transpose(1, 2).contiguous().view(B, L, self.nh * self.hd)
         x = x + self.wo(attn)
         fn = self.ffn_norm(x)
@@ -408,9 +425,8 @@ class DPulseAdapter(nn.Module):
         chunks = comp.reshape(B, M, C_enc * (Dc // 2))
         h = self.chunker_norm(self.chunker_proj(chunks))
         pos = torch.arange(M, device=eh_seq.device)
-        mask = torch.triu(torch.full((1, 1, M, M), float("-inf"), device=eh_seq.device), diagonal=1)
         for blk in self.coarse_layers:
-            h = blk(h, pos, mask)
+            h = blk(h, pos, True)
         return torch.cat([x0, h], dim=1)
 
     def convert_coarse(self, x_coarse: torch.Tensor) -> torch.Tensor:
@@ -518,44 +534,45 @@ class DPulseAdapter(nn.Module):
         k_eh_all, v_eh_all = self.target_blk_kv_pre_rope(eh_seq, tgt_blk)
 
         x_coarse_all = self.encode_coarse_sequence(eh_seq)
-        u_list, k_win_list, v_win_list, mask_list = [], [], [], []
-        zero_kv = torch.zeros((cfg.n_kv_heads, W, cfg.head_dim), device=device, dtype=k_eh_all.dtype)
-        for p in anchors:
-            n_hist = p - 1
-            g = n_hist // C_enc
-            u_list.append(self.convert_coarse(x_coarse_all[0, g]))
-            w_cur = min(n_hist, W)
-            if w_cur > 0:
-                ks = k_eh_all[0, :, n_hist - w_cur : n_hist, :]
-                vs = v_eh_all[0, :, n_hist - w_cur : n_hist, :]
-                if w_cur < W:
-                    ks = torch.cat([ks, zero_kv[:, : W - w_cur, :]], dim=1)
-                    vs = torch.cat([vs, zero_kv[:, : W - w_cur, :]], dim=1)
-            else:
-                ks, vs = zero_kv, zero_kv
-            k_win_list.append(ks)
-            v_win_list.append(vs)
-            m = torch.full((cfg.n_heads, 1, R + W), float("-inf"), device=device, dtype=torch.float32)
-            m[:, :, :R] = self.coarse_attn_bias.view(cfg.n_heads, 1, 1).float()
-            if w_cur > 0:
-                m[:, :, R : R + w_cur] = 0.0
-            mask_list.append(m)
+        anc_t = torch.tensor(anchors, device=device, dtype=torch.long)  # [Na]
+        n_hist = anc_t - 1                                              # [Na]
+        g_idx = n_hist // C_enc                                         # [Na]
 
-        u_stack = torch.stack(u_list, dim=0)
+        # Single batched Context Converter call instead of Na sequential calls
+        u_stack = self.convert_coarse(x_coarse_all[0, g_idx])           # [Na, R, D]
         pos_u = torch.arange(R, device=device, dtype=torch.long)
         k_u, v_u = self.target_blk_kv_project(u_stack, pos_u, tgt_blk)
 
-        k_win = torch.stack(k_win_list, dim=0)
-        v_win = torch.stack(v_win_list, dim=0)
+        # Vectorized sliding-window KV gather + mask construction (bit-identical to per-anchor loop)
+        w_cur = n_hist.clamp(max=W)                                     # [Na]
+        w_start = n_hist - w_cur                                        # [Na] (>= 0)
+        w_offsets = torch.arange(W, device=device, dtype=torch.long)    # [W]
+        valid = w_offsets[None, :] < w_cur[:, None]                     # [Na, W]
+        T_eh = k_eh_all.shape[2]
+        gather_idx = (w_start[:, None] + w_offsets[None, :]).clamp(max=max(0, T_eh - 1))  # [Na, W]
+
+        # k_eh_all / v_eh_all: [1, nkv, T_eh, hd] -> [Na, nkv, W, hd]
+        k_win = k_eh_all[0, :, gather_idx, :].permute(1, 0, 2, 3)
+        v_win = v_eh_all[0, :, gather_idx, :].permute(1, 0, 2, 3)
+        valid_kv = valid[:, None, :, None]
+        k_win = torch.where(valid_kv, k_win, torch.zeros((), device=device, dtype=k_win.dtype))
+        v_win = torch.where(valid_kv, v_win, torch.zeros((), device=device, dtype=v_win.dtype))
+
         pos_win = torch.arange(R, R + W, device=device, dtype=torch.long)
         k_win = apply_partial_rope_neox(k_win, pos_win, cfg.n_rot, cfg.target_rope_theta)
 
         k_ctx = torch.cat([k_u, k_win], dim=2)
         v_ctx = torch.cat([v_u, v_win], dim=2)
-        ctx_mask = torch.stack(mask_list, dim=0)
 
-        base_q_pos = torch.tensor([R + min(p - 1, W) for p in anchors], device=device, dtype=torch.long)
-        anc_t = torch.tensor(anchors, device=device, dtype=torch.long)
+        m_coarse = self.coarse_attn_bias.float().view(1, cfg.n_heads, 1, 1).expand(Na, cfg.n_heads, 1, R)
+        m_win = torch.where(
+            valid[:, None, None, :],
+            torch.zeros((), device=device, dtype=torch.float32),
+            torch.full((), float("-inf"), device=device, dtype=torch.float32),
+        ).expand(Na, cfg.n_heads, 1, W)
+        ctx_mask = torch.cat([m_coarse, m_win], dim=-1)
+
+        base_q_pos = R + w_cur                                          # [Na]
         e_cur = emb_seq[0, anc_t, :]
         h_cur = f_seq[0, anc_t - 1, :]
 
