@@ -15,6 +15,8 @@
 
 Inspired by hierarchical autoregressive modeling (*PHOTON*, arXiv:2512.20687), DPulse shares the target model's frozen embeddings, final full-attention layer, and `lm_head` while bounding its own draft KV cache to a fixed local window (`W = 256`) plus a 1/4-rate compressed coarse context (`R = 4` prefix slots). This delivers **1.3×–1.74× lossless speedups** with **O(1) constant draft latency (`1.65–2.8 ms/round`)** across short and long contexts (`12K+` tokens) — even on VRAM-constrained 8 GB and 16 GB GPUs.
 
+> **Availability Notice:** This repository (including code, documentation, and associated checkpoints) may be made private or taken offline at any time without prior notice.
+
 ---
 
 ## News

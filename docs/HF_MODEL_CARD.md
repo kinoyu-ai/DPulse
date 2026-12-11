@@ -25,7 +25,8 @@ tags:
 [![Reference](https://img.shields.io/badge/Inspired%20by-arXiv%3A2512.20687-b31b1b.svg)](https://arxiv.org/abs/2512.20687)
 
 > **Note — Draft Adapter Only (Not a Standalone Model)**  
-> This repository provides **lightweight DPulse speculative decoding draft adapters** only (**zero base model weights**). Load an adapter alongside its matching target model (`Qwen/Qwen3.8-27B` or `Qwen/Qwen3.5-9B`) in **[kinoyu-ai/llama.cpp-dpulse](https://github.com/kinoyu-ai/llama.cpp-dpulse)** or the reference PyTorch runtime in **[kinoyu-ai/DPulse](https://github.com/kinoyu-ai/DPulse)**.
+> This repository provides **lightweight DPulse speculative decoding draft adapters** only (**zero base model weights**). Load an adapter alongside its matching target model (`Qwen/Qwen3.8-27B` or `Qwen/Qwen3.5-9B`) in **[kinoyu-ai/llama.cpp-dpulse](https://github.com/kinoyu-ai/llama.cpp-dpulse)** or the reference PyTorch runtime in **[kinoyu-ai/DPulse](https://github.com/kinoyu-ai/DPulse)**.  
+> **Availability Notice:** This repository and its hosted checkpoints may be made private or removed at any time without prior notice.
 
 ## Model Summary
 
