@@ -431,7 +431,17 @@ def main():
     if not train_seqs:
         raise RuntimeError(f"No valid training sequences (>=24 tokens) loaded from {args.train_data}")
 
-    if not args.init_ckpt and not args.no_calibrate_skips:
+    resume_path = out_dir / f"{args.run_name}_resume_state.pt"
+    resume_state = None
+    if resume_path.is_file():
+        resume_state = torch.load(str(resume_path), map_location="cpu", weights_only=False)
+        print(
+            f"[Resume] Found {resume_path} (ep={resume_state['epoch']}, batch_idx={resume_state['batch_idx']}, "
+            f"step={resume_state['step']}, best_kl={resume_state['best_kl']:.4f})",
+            flush=True,
+        )
+
+    if resume_state is None and not args.init_ckpt and not args.no_calibrate_skips:
         sample = torch.tensor([train_seqs[0][1][:128]], device=teacher.train_device, dtype=torch.long)
         teacher.calibrate_eh_skips(sample)
 
@@ -448,7 +458,11 @@ def main():
     torch.manual_seed(args.seed)
     adapter_dtype = torch.bfloat16 if args.dtype == "bf16" else torch.float16
 
-    if args.init_ckpt:
+    if resume_state is not None:
+        cfg = DPulseConfig.from_dict(resume_state["config"])
+        adapter = DPulseAdapter(cfg).to(device=teacher.train_device, dtype=torch.float32)
+        adapter.load_state_dict(resume_state["model"])
+    elif args.init_ckpt:
         cfg_dict, sd = load_warm_start(args.init_ckpt)
         cfg = DPulseConfig.from_dict(cfg_dict)
         if args.coarse_rope_theta > 0:
@@ -520,14 +534,54 @@ def main():
         return args.min_lr + 0.5 * (args.lr - args.min_lr) * (1.0 + math.cos(math.pi * prog))
 
     def save_ckpt(name: str, step: int, val_kl: float):
+        tmp = out_dir / f"{args.run_name}_{name}.pt.tmp"
+        dst = out_dir / f"{args.run_name}_{name}.pt"
         torch.save(
             {"config": cfg.to_dict(), "model": {k: v.detach().cpu() for k, v in adapter.state_dict().items()}, "step": step, "val_kl": val_kl},
-            out_dir / f"{args.run_name}_{name}.pt",
+            tmp,
         )
+        tmp.replace(dst)
+
+    def save_resume(ep_now: int, batch_idx_now: int, step_now: int, best_kl_now: float, best_k2_now: float):
+        tmp = out_dir / f"{args.run_name}_resume_state.pt.tmp"
+        opt_sd = opt.state_dict()
+        cpu_opt_state = {
+            k: {sk: (sv.detach().cpu() if torch.is_tensor(sv) else sv) for sk, sv in v.items()}
+            for k, v in opt_sd["state"].items()
+        }
+        opt_sd["state"] = cpu_opt_state
+        torch.save(
+            {
+                "config": cfg.to_dict(),
+                "model": {k: v.detach().cpu() for k, v in adapter.state_dict().items()},
+                "optimizer": opt_sd,
+                "scaler": scaler.state_dict() if use_scaler else None,
+                "epoch": ep_now,
+                "batch_idx": batch_idx_now,
+                "step": step_now,
+                "best_kl": best_kl_now,
+                "best_k2": best_k2_now,
+            },
+            tmp,
+        )
+        tmp.replace(resume_path)
 
     best_kl = 1e9
     best_k2 = 0.0
-    if val_seqs:
+    start_ep = 1
+    start_bidx = 0
+    step = 0
+    if resume_state is not None:
+        opt.load_state_dict(resume_state["optimizer"])
+        if use_scaler and resume_state.get("scaler") is not None:
+            scaler.load_state_dict(resume_state["scaler"])
+        start_ep = int(resume_state["epoch"])
+        start_bidx = int(resume_state["batch_idx"])
+        step = int(resume_state["step"])
+        best_kl = float(resume_state["best_kl"])
+        best_k2 = float(resume_state["best_k2"])
+        del resume_state
+    elif val_seqs:
         vkl, va, vals, dstr = evaluate(
             adapter, teacher, val_seqs, args.max_draft_k, args.n_anchors, slot_w,
             teacher_batch_tokens=args.teacher_batch_tokens, teacher_max_batch=args.teacher_max_batch,
@@ -535,12 +589,11 @@ def main():
         print(f"[Val step=0] kl={vkl:.4f} accs={[round(x*100,1) for x in va]} est_al(K2/3/4)={vals[0]:.2f}/{vals[1]:.2f}/{vals[2]:.2f} | {dstr}", flush=True)
         best_kl, best_k2 = vkl, vals[0]
 
-    rng = random.Random(args.seed)
     t_start = time.time()
-    step = 0
     opt.zero_grad(set_to_none=True)
 
-    for ep in range(1, args.epochs + 1):
+    for ep in range(start_ep, args.epochs + 1):
+        rng = random.Random(args.seed + ep * 1009)
         order = list(range(len(train_seqs)))
         rng.shuffle(order)
         t_batches = build_teacher_batches(
@@ -550,7 +603,9 @@ def main():
         kl_acc = emb_acc = rec_acc = 0.0
         acc_sum = [0.0] * args.max_draft_k
 
-        for b_idxs in t_batches:
+        for b_idx, b_idxs in enumerate(t_batches):
+            if ep == start_ep and b_idx < start_bidx:
+                continue
             b_seqs = []
             b_anchors = []
             for idx in b_idxs:
@@ -630,7 +685,10 @@ def main():
                         if vals[0] > best_k2:
                             best_k2 = vals[0]
                             save_ckpt("best_k2", step, vkl)
+                        save_resume(ep, b_idx + 1, step, best_kl, best_k2)
             del h_list
+        start_bidx = 0
+        save_resume(ep + 1, 0, step, best_kl, best_k2)
 
     save_ckpt("final", step, best_kl)
     teacher.close()
