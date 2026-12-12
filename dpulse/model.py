@@ -174,7 +174,7 @@ class RMSNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig = x.dtype
-        if _HAS_F_RMS_NORM:
+        if _HAS_F_RMS_NORM and x.device.type != "xla":
             return F.rms_norm(x.float(), (x.shape[-1],), self.weight.float(), self.eps).to(orig)
         xf = x.float()
         out = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
@@ -246,7 +246,15 @@ class CoarseBlock(nn.Module):
         if self.n_rep > 1:
             k = k[:, :, None, :, :].expand(B, self.nkv, self.n_rep, L, self.hd).reshape(B, self.nh, L, self.hd)
             v = v[:, :, None, :, :].expand(B, self.nkv, self.n_rep, L, self.hd).reshape(B, self.nh, L, self.hd)
-        if mask is None:
+        if q.device.type == "xla":
+            scores = torch.matmul(q.float(), k.float().transpose(-2, -1)) * (1.0 / math.sqrt(self.hd))
+            if mask is True:
+                cmask = torch.triu(torch.full((1, 1, L, L), float("-inf"), device=q.device, dtype=torch.float32), diagonal=1)
+                scores = scores + cmask
+            elif isinstance(mask, torch.Tensor):
+                scores = scores + mask.float()
+            attn = torch.matmul(F.softmax(scores, dim=-1).to(v.dtype), v)
+        elif mask is None:
             attn = F.scaled_dot_product_attention(q, k, v, is_causal=False)
         elif isinstance(mask, bool):
             attn = F.scaled_dot_product_attention(q, k, v, is_causal=mask)
@@ -435,10 +443,14 @@ class DPulseAdapter(nn.Module):
         return self.conv_out_norm(h.view(*orig, self.cfg.prefix_len, self.cfg.d_model))
 
     def predict_latent_emb(self, h_j: torch.Tensor, slot_idx: int) -> torch.Tensor:
-        with torch.amp.autocast("cuda", enabled=False):
-            x = self.lat_in_norm(h_j.float()) + self.lat_slot_emb[slot_idx].float()
-            act = F.silu(F.linear(x, self.lat_gate.weight.float())) * F.linear(x, self.lat_up.weight.float())
-            return F.linear(act, self.lat_down.weight.float()).to(h_j.dtype)
+        if h_j.device.type == "cuda":
+            with torch.amp.autocast("cuda", enabled=False):
+                x = self.lat_in_norm(h_j.float()) + self.lat_slot_emb[slot_idx].float()
+                act = F.silu(F.linear(x, self.lat_gate.weight.float())) * F.linear(x, self.lat_up.weight.float())
+                return F.linear(act, self.lat_down.weight.float()).to(h_j.dtype)
+        x = self.lat_in_norm(h_j.float()) + self.lat_slot_emb[slot_idx].float()
+        act = F.silu(F.linear(x, self.lat_gate.weight.float())) * F.linear(x, self.lat_up.weight.float())
+        return F.linear(act, self.lat_down.weight.float()).to(h_j.dtype)
 
     def target_blk_kv_pre_rope(self, x: torch.Tensor, tgt_blk) -> Tuple[torch.Tensor, torch.Tensor]:
         B, L, _ = x.shape

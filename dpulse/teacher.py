@@ -127,10 +127,18 @@ def _is_full_attention_layer(layer: nn.Module) -> bool:
     return hasattr(attn, "q_proj") or hasattr(attn, "qkv_proj")
 
 
-def _load_hf_text_model(model_name_or_path: str, hf_cfg: Any, dtype: torch.dtype, device_map: Any, trust_remote_code: bool):
-    """Load any HF CausalLM or VLM text backbone (dropping vision tower to save VRAM, never loading MTP)."""
+def _load_hf_text_model(
+    model_name_or_path: str,
+    hf_cfg: Any,
+    dtype: torch.dtype,
+    device_map: Any,
+    trust_remote_code: bool,
+    target_device: Optional[torch.device] = None,
+):
+    """Load any HF CausalLM or VLM text backbone (dropping vision tower to save VRAM/HBM, never loading MTP)."""
     import importlib.util
-    has_accel = importlib.util.find_spec("accelerate") is not None
+    is_xla = (target_device is not None and target_device.type == "xla")
+    has_accel = (not is_xla) and (importlib.util.find_spec("accelerate") is not None)
     load_kwargs = dict(dtype=dtype, trust_remote_code=trust_remote_code)
     if has_accel and device_map is not None:
         load_kwargs["device_map"] = device_map
@@ -143,7 +151,7 @@ def _load_hf_text_model(model_name_or_path: str, hf_cfg: Any, dtype: torch.dtype
         from transformers import AutoModelForImageTextToText
         model = AutoModelForImageTextToText.from_pretrained(model_name_or_path, **load_kwargs)
 
-    # Discard unused vision encoder weights (text-only DPulse training) to reclaim VRAM
+    # Discard unused vision encoder weights (text-only DPulse training) to reclaim VRAM/HBM
     dropped = []
     for owner in (model, getattr(model, "model", None)):
         if owner is None:
@@ -152,9 +160,14 @@ def _load_hf_text_model(model_name_or_path: str, hf_cfg: Any, dtype: torch.dtype
             if hasattr(owner, attr) and getattr(owner, attr) is not None:
                 delattr(owner, attr)
                 dropped.append(attr)
-    if dropped and torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    if dropped:
+        if torch.cuda.is_available() and not is_xla:
+            torch.cuda.empty_cache()
         print(f"[GenericHFTeacher] Freed unused multimodal modules: {dropped}", flush=True)
+
+    if target_device is not None:
+        model.to(target_device)
+        return model
 
     # Manual multi-GPU / single-GPU placement when accelerate is not installed
     if not has_accel and torch.cuda.is_available():
@@ -202,19 +215,25 @@ class GenericHFTeacher:
         target_layer_idx: Optional[int] = None,
         tap_layers: Optional[Tuple[int, ...]] = None,
         trust_remote_code: bool = True,
+        device: Optional[torch.device] = None,
     ):
         t0 = time.time()
         self.dtype = torch.bfloat16 if dtype_str == "bf16" else torch.float16
         self.tok = AutoTokenizer.from_pretrained(model_name_or_path, trust_remote_code=trust_remote_code)
         self.hf_cfg = AutoConfig.from_pretrained(model_name_or_path, trust_remote_code=trust_remote_code)
 
-        n_gpus = torch.cuda.device_count()
-        if single_gpu or n_gpus <= 1:
+        is_xla = (device is not None and device.type == "xla")
+        n_gpus = 0 if is_xla else torch.cuda.device_count()
+        if device is not None:
+            device_map = None
+        elif single_gpu or n_gpus <= 1:
             device_map = {"": 0} if n_gpus >= 1 else "cpu"
         else:
             device_map = "auto"
 
-        self.model = _load_hf_text_model(model_name_or_path, self.hf_cfg, self.dtype, device_map, trust_remote_code)
+        self.model = _load_hf_text_model(
+            model_name_or_path, self.hf_cfg, self.dtype, device_map, trust_remote_code, target_device=device
+        )
         self.model.eval()
         for p in self.model.parameters():
             p.requires_grad_(False)
@@ -269,9 +288,14 @@ class GenericHFTeacher:
             self.final_norm.register_forward_hook(_final_norm_hook),
         ]
 
-        mem_info = ", ".join(
-            f"GPU{i}={torch.cuda.memory_allocated(i)/1e9:.2f}GB" for i in range(n_gpus)
-        ) if n_gpus > 0 else "CPU"
+        if is_xla:
+            mem_info = f"XLA({device})"
+        elif n_gpus > 0:
+            mem_info = ", ".join(
+                f"GPU{i}={torch.cuda.memory_allocated(i)/1e9:.2f}GB" for i in range(n_gpus)
+            )
+        else:
+            mem_info = "CPU"
         print(
             f"[GenericHFTeacher] Loaded {cfg_prelim.target_model} ({n_layers} layers, target=blk.{self.target_layer_idx}, "
             f"taps={self.tap_layers}, d={cfg_prelim.d_model}, nh={cfg_prelim.n_heads}, nkv={cfg_prelim.n_kv_heads}, "
