@@ -27,12 +27,15 @@ import torch
 import torch.nn.functional as F
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+_COLAB_DIR = pathlib.Path(__file__).resolve().parent
+for _p in (str(ROOT), str(_COLAB_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from dpulse.model import DPulseConfig, DPulseAdapter
 from dpulse.teacher import GenericHFTeacher
 from scripts.train_dpulse import load_sequences, load_warm_start
+from hf_sync import sync_files
 
 try:
     import torch_xla
@@ -323,6 +326,7 @@ def main():
     ap.add_argument("--eval-every", type=int, default=200)
     ap.add_argument("--init-ckpt", default="", help="Warm-start .pt or SafeTensors directory (used only if no resume_state.pt)")
     ap.add_argument("--max-hours", type=float, default=0.0, help="Gracefully save & exit after N hours (0 = unlimited)")
+    ap.add_argument("--hf-sync-repo", default="", help="Optional private HF dataset repo to sync checkpoints/resume state")
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
@@ -455,6 +459,17 @@ def main():
             str(tmp),
         )
         tmp.replace(resume_path)
+        if args.hf_sync_repo:
+            work_root = out_dir.parent
+            cand_names = [
+                f"{args.run_name}_resume_state.pt",
+                f"{args.run_name}_latest.pt",
+                f"{args.run_name}_best.pt",
+                f"{args.run_name}_best_k2.pt",
+                f"{args.run_name}_final.pt",
+            ]
+            rels = [str((out_dir / fn).relative_to(work_root)) for fn in cand_names if (out_dir / fn).is_file()]
+            sync_files(args.hf_sync_repo, work_root, rels, f"train ep={ep_now} step={step_now} best_kl={best_kl_now:.4f}")
 
     start_ep = 1
     start_bidx = 0
@@ -588,6 +603,16 @@ def main():
         save_resume(ep + 1, 0, step, best_kl, best_k2)
 
     save_ckpt("final", step, best_kl)
+    if args.hf_sync_repo:
+        work_root = out_dir.parent
+        cand_names = [
+            f"{args.run_name}_final.pt",
+            f"{args.run_name}_best.pt",
+            f"{args.run_name}_best_k2.pt",
+            f"{args.run_name}_latest.pt",
+        ]
+        rels = [str((out_dir / fn).relative_to(work_root)) for fn in cand_names if (out_dir / fn).is_file()]
+        sync_files(args.hf_sync_repo, work_root, rels, f"train final step={step} best_kl={best_kl:.4f}")
     teacher.close()
     print(f"[Done] Saved final checkpoint to {out_dir / f'{args.run_name}_final.pt'} (best_kl={best_kl:.4f}, best_k2={best_k2:.2f})", flush=True)
 

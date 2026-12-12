@@ -23,6 +23,11 @@ from typing import List
 import torch
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, StaticCache
 
+_COLAB_DIR = pathlib.Path(__file__).resolve().parent
+if str(_COLAB_DIR) not in sys.path:
+    sys.path.insert(0, str(_COLAB_DIR))
+from hf_sync import sync_files
+
 try:
     import torch_xla
     import torch_xla.core.xla_model as xm
@@ -106,12 +111,15 @@ def run_job(
     model,
     tok,
     device: torch.device,
+    work_root: pathlib.Path,
     in_path: pathlib.Path,
     out_path: pathlib.Path,
     prompt_len: int,
     gen_len: int,
     batch_size: int,
     t_deadline: float,
+    hf_sync_repo: str = "",
+    hf_sync_minutes: float = 15.0,
 ):
     if not in_path.is_file():
         print(f"[TPU-Gen] Missing {in_path}, skipping.", flush=True)
@@ -149,13 +157,24 @@ def run_job(
         flush=True,
     )
     t_job = time.time()
+    t_last_sync = t_job
     kept_run = 0
     done_run = 0
+
+    def _do_hf_sync(cursor_val: int):
+        if not hf_sync_repo:
+            return
+        rels = [
+            str(out_path.relative_to(work_root)),
+            str(cursor_path.relative_to(work_root)),
+        ]
+        sync_files(hf_sync_repo, work_root, rels, f"gen {out_path.name} cursor={cursor_val}")
 
     with out_path.open("a", encoding="utf-8") as fout:
         for b0 in range(start_idx, total, batch_size):
             if t_deadline > 0 and time.time() >= t_deadline:
                 print(f"[TPU-Gen] Reached time budget at {b0}/{total}; saved cursor cleanly.", flush=True)
+                _do_hf_sync(b0)
                 return False
 
             chunk = items[b0 : b0 + batch_size]
@@ -246,7 +265,11 @@ def run_job(
                 f"batch={dt_b:5.1f}s ({tok_s:6.0f} tok/s) | avg={seq_s:4.2f} seq/s | ETA={eta_m:5.1f}m",
                 flush=True,
             )
+            if hf_sync_repo and hf_sync_minutes > 0 and (time.time() - t_last_sync) >= hf_sync_minutes * 60.0:
+                _do_hf_sync(new_cursor)
+                t_last_sync = time.time()
 
+    _do_hf_sync(total)
     print(f"[TPU-Gen] Completed {out_path.name}: +{kept_run} seqs kept in {(time.time()-t_job)/60:.1f}m.", flush=True)
     return True
 
@@ -264,11 +287,14 @@ def main():
     ap.add_argument("--long-gen-len", type=int, default=256)
     ap.add_argument("--long-batch", type=int, default=8)
     ap.add_argument("--max-hours", type=float, default=0.0, help="Stop gracefully after N hours (0 = run until finished)")
+    ap.add_argument("--hf-sync-repo", default="", help="Optional private HF dataset repo for periodic auto-backup")
+    ap.add_argument("--hf-sync-minutes", type=float, default=15.0, help="Upload progress to HF every N minutes")
     args = ap.parse_args()
 
     device = get_device(args.device)
     dtype = torch.bfloat16 if args.dtype == "bf16" else torch.float16
-    work = pathlib.Path(args.work_dir) / "data"
+    work_root = pathlib.Path(args.work_dir)
+    work = work_root / "data"
     work.mkdir(parents=True, exist_ok=True)
 
     print(f"[TPU-Gen] Loading {args.model} on {device} ({args.dtype})...", flush=True)
@@ -286,7 +312,10 @@ def main():
         ("prompts_long_train.jsonl",  "train_long_onpolicy.jsonl",  args.long_prompt_len,  args.long_gen_len,  args.long_batch),
     ]
     for inp, out, plen, glen, bs in jobs:
-        ok = run_job(model, tok, device, work / inp, work / out, plen, glen, bs, t_deadline)
+        ok = run_job(
+            model, tok, device, work_root, work / inp, work / out, plen, glen, bs, t_deadline,
+            hf_sync_repo=args.hf_sync_repo, hf_sync_minutes=args.hf_sync_minutes,
+        )
         if not ok:
             print("[TPU-Gen] Stopped cleanly at time budget; re-run cell to continue.", flush=True)
             break
