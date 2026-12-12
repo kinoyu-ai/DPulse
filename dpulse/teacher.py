@@ -137,8 +137,8 @@ def _load_hf_text_model(
 ):
     """Load any HF CausalLM or VLM text backbone (dropping vision tower to save VRAM/HBM, never loading MTP)."""
     import importlib.util
-    is_xla = (target_device is not None and target_device.type == "xla")
-    has_accel = (not is_xla) and (importlib.util.find_spec("accelerate") is not None)
+    is_tpu = (target_device is not None and target_device.type in ("xla", "tpu"))
+    has_accel = (not is_tpu) and (importlib.util.find_spec("accelerate") is not None)
     load_kwargs = dict(dtype=dtype, trust_remote_code=trust_remote_code)
     if has_accel and device_map is not None:
         load_kwargs["device_map"] = device_map
@@ -161,7 +161,7 @@ def _load_hf_text_model(
                 delattr(owner, attr)
                 dropped.append(attr)
     if dropped:
-        if torch.cuda.is_available() and not is_xla:
+        if torch.cuda.is_available() and not is_tpu:
             torch.cuda.empty_cache()
         print(f"[GenericHFTeacher] Freed unused multimodal modules: {dropped}", flush=True)
 
@@ -222,8 +222,8 @@ class GenericHFTeacher:
         self.tok = AutoTokenizer.from_pretrained(model_name_or_path, trust_remote_code=trust_remote_code)
         self.hf_cfg = AutoConfig.from_pretrained(model_name_or_path, trust_remote_code=trust_remote_code)
 
-        is_xla = (device is not None and device.type == "xla")
-        n_gpus = 0 if is_xla else torch.cuda.device_count()
+        is_tpu = (device is not None and device.type in ("xla", "tpu"))
+        n_gpus = 0 if is_tpu else torch.cuda.device_count()
         if device is not None:
             device_map = None
         elif single_gpu or n_gpus <= 1:
@@ -288,8 +288,8 @@ class GenericHFTeacher:
             self.final_norm.register_forward_hook(_final_norm_hook),
         ]
 
-        if is_xla:
-            mem_info = f"XLA({device})"
+        if is_tpu:
+            mem_info = f"TPU({device})"
         elif n_gpus > 0:
             mem_info = ", ".join(
                 f"GPU{i}={torch.cuda.memory_allocated(i)/1e9:.2f}GB" for i in range(n_gpus)

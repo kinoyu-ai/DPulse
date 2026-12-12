@@ -174,7 +174,7 @@ class RMSNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig = x.dtype
-        if _HAS_F_RMS_NORM and x.device.type != "xla":
+        if _HAS_F_RMS_NORM and x.device.type not in ("xla", "tpu"):
             return F.rms_norm(x.float(), (x.shape[-1],), self.weight.float(), self.eps).to(orig)
         xf = x.float()
         out = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
@@ -246,7 +246,7 @@ class CoarseBlock(nn.Module):
         if self.n_rep > 1:
             k = k[:, :, None, :, :].expand(B, self.nkv, self.n_rep, L, self.hd).reshape(B, self.nh, L, self.hd)
             v = v[:, :, None, :, :].expand(B, self.nkv, self.n_rep, L, self.hd).reshape(B, self.nh, L, self.hd)
-        if q.device.type == "xla":
+        if q.device.type in ("xla", "tpu"):
             scores = torch.matmul(q.float(), k.float().transpose(-2, -1)) * (1.0 / math.sqrt(self.hd))
             if mask is True:
                 cmask = torch.triu(torch.full((1, 1, L, L), float("-inf"), device=q.device, dtype=torch.float32), diagonal=1)

@@ -36,41 +36,7 @@ from dpulse.model import DPulseConfig, DPulseAdapter
 from dpulse.teacher import GenericHFTeacher
 from scripts.train_dpulse import load_sequences, load_warm_start
 from hf_sync import sync_files
-
-try:
-    import torch_xla
-    import torch_xla.core.xla_model as xm
-    _HAS_XLA = True
-except ImportError:
-    torch_xla = None
-    xm = None
-    _HAS_XLA = False
-
-
-def xla_sync():
-    if _HAS_XLA:
-        if hasattr(torch_xla, "sync"):
-            torch_xla.sync()
-        else:
-            xm.mark_step()
-
-
-def get_device(device_str: str) -> torch.device:
-    if device_str == "tpu" or (device_str == "auto" and _HAS_XLA):
-        if not _HAS_XLA:
-            raise RuntimeError("torch_xla is not installed. Select a TPU runtime in Colab.")
-        return torch_xla.device() if hasattr(torch_xla, "device") else xm.xla_device()
-    if device_str == "cuda" or (device_str == "auto" and torch.cuda.is_available()):
-        return torch.device("cuda:0")
-    return torch.device("cpu")
-
-
-def autocast_ctx(device: torch.device, dtype: torch.dtype):
-    if device.type == "cuda":
-        return torch.amp.autocast("cuda", dtype=dtype)
-    if device.type == "xla":
-        return torch.amp.autocast("xla", dtype=torch.bfloat16)
-    return torch.amp.autocast("cpu", dtype=torch.bfloat16, enabled=(dtype == torch.bfloat16))
+from tpu_backend import autocast_ctx, get_backend_name, get_device, is_tpu_device, tpu_sync
 
 
 def rms_norm_xla_safe(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
@@ -221,7 +187,7 @@ def evaluate_static(
 ):
     adapter.eval()
     dev = teacher.train_device
-    is_xla = (dev.type == "xla")
+    is_tpu = is_tpu_device(dev)
     pad_id = teacher.tok.pad_token_id if teacher.tok.pad_token_id is not None else 0
     rng = random.Random(12345)
     val_anchors = [sample_fixed_anchors(len(ids), n_anchors, k_draft, rng) for _, ids in val_seqs]
@@ -261,8 +227,8 @@ def evaluate_static(
                 ids_b[b_i, :L] = torch.tensor(ids[:L], device=dev, dtype=torch.long)
                 mask_b[b_i, :L] = 1
             hl_b, hm_b, hh_b, emb_b = teacher.forward_hidden(ids_b, attention_mask=mask_b)
-            if is_xla:
-                xla_sync()
+            if is_tpu:
+                tpu_sync(dev, step_only=True)
             for b_i in range(real_n):
                 _, dom, _, anc = chunk[b_i]
                 with autocast_ctx(dev, teacher.dtype):
@@ -271,8 +237,8 @@ def evaluate_static(
                         hl_b[b_i : b_i + 1], hm_b[b_i : b_i + 1], hh_b[b_i : b_i + 1], emb_b[b_i : b_i + 1],
                         anc, k_draft, slot_w, 0.0, 0.0,
                     )
-                if is_xla:
-                    xla_sync()
+                if is_tpu:
+                    tpu_sync(dev, step_only=True)
                 kls.append(float(kl_t.item()))
                 dom_accs.setdefault(dom, [[] for _ in range(k_draft)])
                 for j, a in enumerate(sa_t):
@@ -331,7 +297,7 @@ def main():
     args = ap.parse_args()
 
     device = get_device(args.device)
-    is_xla = (device.type == "xla")
+    is_tpu = is_tpu_device(device)
     buckets = parse_bucket_spec(args.buckets)
     max_len = buckets[-1][0]
 
@@ -343,11 +309,11 @@ def main():
         args.model,
         single_gpu=(device.type == "cuda"),
         dtype_str=args.dtype,
-        device=device if is_xla else None,
+        device=device if is_tpu else None,
     )
     train_seqs = load_sequences(args.train_data, teacher.tok, max_len=max_len)
     val_seqs = load_sequences(args.val_data, teacher.tok, max_len=max_len)
-    print(f"[TPU-Train] device={device}, train={len(train_seqs)}, val={len(val_seqs)}, buckets={buckets}", flush=True)
+    print(f"[TPU-Train] backend={get_backend_name()}, device={device}, train={len(train_seqs)}, val={len(val_seqs)}, buckets={buckets}", flush=True)
     if not train_seqs:
         raise RuntimeError(f"No valid training sequences loaded from {args.train_data}")
 
@@ -420,8 +386,8 @@ def main():
         return args.min_lr + 0.5 * (args.lr - args.min_lr) * (1.0 + math.cos(math.pi * prog))
 
     def save_ckpt(name: str, step_now: int, val_kl: float):
-        if is_xla:
-            xla_sync()
+        if is_tpu:
+            tpu_sync(dev, step_only=False)
         tmp = out_dir / f"{args.run_name}_{name}.pt.tmp"
         dst = out_dir / f"{args.run_name}_{name}.pt"
         torch.save(
@@ -436,8 +402,8 @@ def main():
         tmp.replace(dst)
 
     def save_resume(ep_now: int, batch_idx_now: int, step_now: int, best_kl_now: float, best_k2_now: float):
-        if is_xla:
-            xla_sync()
+        if is_tpu:
+            tpu_sync(dev, step_only=False)
         tmp = out_dir / f"{args.run_name}_resume_state.pt.tmp"
         # Move optimizer state tensors to CPU safely for Drive persistence
         opt_sd = opt.state_dict()
@@ -526,8 +492,8 @@ def main():
                 b_anchors.append(sample_fixed_anchors(L, args.n_anchors, args.max_draft_k, anc_rng))
 
             hl_b, hm_b, hh_b, emb_b = teacher.forward_hidden(ids_b, attention_mask=mask_b)
-            if is_xla:
-                xla_sync()
+            if is_tpu:
+                tpu_sync(dev, step_only=True)
 
             for i in range(bs):
                 anc = b_anchors[i]
@@ -547,8 +513,8 @@ def main():
                 for j, a in enumerate(sa_t):
                     acc_sum[j] = acc_sum[j] + a
                 accum += 1
-                if is_xla:
-                    xla_sync()
+                if is_tpu:
+                    tpu_sync(dev, step_only=True)
 
                 if accum >= args.grad_accum:
                     step += 1
@@ -558,8 +524,8 @@ def main():
                     torch.nn.utils.clip_grad_norm_(adapter.parameters(), 1.0)
                     opt.step()
                     opt.zero_grad(set_to_none=True)
-                    if is_xla:
-                        xla_sync()
+                    if is_tpu:
+                        tpu_sync(dev, step_only=True)
 
                     if step == 1 or step % 10 == 0:
                         kl_v = float(kl_acc.item()) / accum

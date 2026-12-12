@@ -27,33 +27,7 @@ _COLAB_DIR = pathlib.Path(__file__).resolve().parent
 if str(_COLAB_DIR) not in sys.path:
     sys.path.insert(0, str(_COLAB_DIR))
 from hf_sync import sync_files
-
-try:
-    import torch_xla
-    import torch_xla.core.xla_model as xm
-    _HAS_XLA = True
-except ImportError:
-    torch_xla = None
-    xm = None
-    _HAS_XLA = False
-
-
-def xla_sync():
-    if _HAS_XLA:
-        if hasattr(torch_xla, "sync"):
-            torch_xla.sync()
-        else:
-            xm.mark_step()
-
-
-def get_device(device_str: str) -> torch.device:
-    if device_str == "tpu" or (device_str == "auto" and _HAS_XLA):
-        if not _HAS_XLA:
-            raise RuntimeError("torch_xla is not installed. Select a TPU runtime in Colab.")
-        return torch_xla.device() if hasattr(torch_xla, "device") else xm.xla_device()
-    if device_str == "cuda" or (device_str == "auto" and torch.cuda.is_available()):
-        return torch.device("cuda:0")
-    return torch.device("cpu")
+from tpu_backend import get_backend_name, get_device, is_tpu_device, tpu_sync
 
 
 def format_prompt(raw: str, idx: int) -> str:
@@ -89,7 +63,7 @@ def load_text_only_model(model_id: str, device: torch.device, dtype: torch.dtype
     for p in model.parameters():
         p.requires_grad_(False)
     model.to(device)
-    xla_sync()
+    tpu_sync(device, step_only=False)
     return model
 
 
@@ -147,13 +121,13 @@ def run_job(
         tok.pad_token = tok.eos_token
 
     cache_len = prompt_len + gen_len
-    is_xla = (device.type == "xla")
+    is_tpu = is_tpu_device(device)
     prefill_pos = torch.arange(prompt_len, device=device, dtype=torch.long)
     decode_positions = [torch.tensor([prompt_len + s], device=device, dtype=torch.long) for s in range(gen_len)]
 
     print(
         f"[TPU-Gen] {out_path.name}: resuming at {start_idx}/{total} "
-        f"(B={batch_size}, P={prompt_len}, GEN={gen_len}, device={device})",
+        f"(B={batch_size}, P={prompt_len}, GEN={gen_len}, device={device}, backend={get_backend_name()})",
         flush=True,
     )
     t_job = time.time()
@@ -209,8 +183,8 @@ def run_job(
 
             full_mask = torch.zeros((batch_size, cache_len), device=device, dtype=attn_mask.dtype)
             full_mask[:, :prompt_len] = attn_mask
-            if is_xla:
-                xla_sync()
+            if is_tpu:
+                tpu_sync(device, step_only=True)
 
             for s in range(gen_len - 1):
                 full_mask[:, prompt_len + s] = 1
@@ -223,8 +197,8 @@ def run_job(
                 )
                 next_tok = out.logits[:, -1, :].argmax(dim=-1, keepdim=True)
                 gen_steps.append(next_tok)
-                if is_xla:
-                    xla_sync()
+                if is_tpu:
+                    tpu_sync(device, step_only=True)
 
             gen_cpu = torch.cat(gen_steps, dim=1)[:real_b].cpu().tolist()
             del cache, out, full_mask, input_ids, attn_mask, gen_steps
